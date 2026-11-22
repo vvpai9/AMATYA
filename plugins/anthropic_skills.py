@@ -213,81 +213,18 @@ def _build_xlsx(output_path: Path, title: str, rows: Optional[List[Dict[str, Any
 
 
 def _build_pptx(output_path: Path, title: str, content: str) -> str:
-    import pptx
-    from pptx.util import Inches, Pt
-    from pptx.dml.color import RGBColor
+    """Generate professional, high-impact, widescreen 16:9 PowerPoint slide decks
+    using AMATYA's core document generation engine."""
+    from core.doc_generator import generate_document
 
-    prs = pptx.Presentation()
-    prs.slide_width = Inches(13.333)  # 16:9 widescreen
-    prs.slide_height = Inches(7.5)
-
-    blank_layout = prs.slide_layouts[6]
-
-    # Slide 1: Title Slide
-    s1 = prs.slides.add_slide(blank_layout)
-    # Background shape
-    bg = s1.shapes.add_shape(pptx.enum.shapes.MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(7.5))
-    bg.fill.solid()
-    bg.fill.fore_color.rgb = RGBColor(10, 25, 47)  # Navy slate
-    bg.line.fill.background()
-
-    # Title box
-    tb = s1.shapes.add_textbox(Inches(1.5), Inches(2.5), Inches(10.333), Inches(2.5))
-    tf = tb.text_frame
-    p1 = tf.paragraphs[0]
-    p1.text = title or "Executive Presentation"
-    p1.font.name = "Arial"
-    p1.font.size = Pt(40)
-    p1.font.bold = True
-    p1.font.color.rgb = RGBColor(255, 255, 255)
-
-    p2 = tf.add_paragraph()
-    p2.text = f"Prepared by AMATYA Systems · {time.strftime('%B %d, %Y')}"
-    p2.font.name = "Arial"
-    p2.font.size = Pt(16)
-    p2.font.color.rgb = RGBColor(0, 204, 255)
-
-    # Content slides split by double newline or sections
-    sections = [s.strip() for s in (content or "").split("\n\n") if s.strip()]
-    if not sections:
-        sections = ["Executive Summary", "Key Objectives & Milestones", "Strategic Next Steps"]
-
-    for idx, sec in enumerate(sections[:6], 2):
-        slide = prs.slides.add_slide(blank_layout)
-        # Header banner
-        hbar = slide.shapes.add_shape(pptx.enum.shapes.MSO_SHAPE.RECTANGLE, 0, 0, Inches(13.333), Inches(1.2))
-        hbar.fill.solid()
-        hbar.fill.fore_color.rgb = RGBColor(15, 35, 60)
-        hbar.line.fill.background()
-
-        htext = slide.shapes.add_textbox(Inches(0.8), Inches(0.2), Inches(11.0), Inches(0.8))
-        hp = htext.text_frame.paragraphs[0]
-        sec_lines = sec.split("\n")
-        hp.text = sec_lines[0].lstrip("#-•* ")
-        hp.font.name = "Arial"
-        hp.font.size = Pt(24)
-        hp.font.bold = True
-        hp.font.color.rgb = RGBColor(0, 204, 255)
-
-        # Body card
-        card = slide.shapes.add_shape(pptx.enum.shapes.MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.8), Inches(1.6), Inches(11.733), Inches(5.2))
-        card.fill.solid()
-        card.fill.fore_color.rgb = RGBColor(245, 248, 252)
-        card.line.color.rgb = RGBColor(210, 225, 245)
-
-        btext = slide.shapes.add_textbox(Inches(1.2), Inches(1.9), Inches(10.9), Inches(4.6))
-        btf = btext.text_frame
-        btf.word_wrap = True
-
-        bullet_lines = sec_lines[1:] if len(sec_lines) > 1 else ["Key metric and operational finding analysis.", "Strategic milestone progress aligned with system goals."]
-        for b_idx, bline in enumerate(bullet_lines):
-            bp = btf.paragraphs[0] if b_idx == 0 else btf.add_paragraph()
-            bp.text = bline.lstrip("-•* ")
-            bp.font.name = "Arial"
-            bp.font.size = Pt(16)
-            bp.font.color.rgb = RGBColor(40, 45, 55)
-
-    prs.save(str(output_path))
+    res = generate_document(
+        output_path=str(output_path),
+        title=title or "Executive Presentation",
+        content=content,
+        theme="navy",
+    )
+    if res.get("ok"):
+        return str(output_path)
     return str(output_path)
 
 
