@@ -235,8 +235,9 @@ class TaskTools:
             try:
                 from actions.document_studio import generate_pdf_from_text
                 generate_pdf_from_text(content, str(target), title=target.stem)
-                # Also copy to Desktop if requested or named as output
-                desktop_dest = Path.home() / "Desktop" / target.name
+                # Also copy to AMATYA_Generated if requested or named as output
+                from core.paths import get_amatya_generated_dir
+                desktop_dest = get_amatya_generated_dir() / target.name
                 import shutil
                 shutil.copy2(str(target), str(desktop_dest))
                 return outcome.done("write_file", saved=str(desktop_dest), bytes=target.stat().st_size)

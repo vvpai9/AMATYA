@@ -1115,16 +1115,20 @@ def computer_settings(
             if curr == "face":
                 target = "reactor_3d"
             elif curr in ("reactor_3d", "core"):
-                target = "reactor_classic"
-            elif curr in ("reactor_classic", "classic_core"):
+                target = "particle"
+            elif curr in ("particle", "celestial", "siri_orb"):
                 target = "orb"
+            elif curr in ("orb", "sphere", "wireframe"):
+                target = "reactor_classic"
             else:
                 target = "face"
+        elif "particle" in raw_val or "celestial" in raw_val or "siri" in raw_val:
+            target = "particle"
         elif "orb" in raw_val or "sphere" in raw_val or "wireframe" in raw_val or "icosahedron" in raw_val:
             target = "orb"
         elif "classic" in raw_val or "older" in raw_val or "v1" in raw_val or "flat" in raw_val:
             target = "reactor_classic"
-        elif "3d" in raw_val or "newer" in raw_val or "gyro" in raw_val:
+        elif "3d" in raw_val or "newer" in raw_val or "gyro" in raw_val or "reactor" in raw_val:
             target = "reactor_3d"
         elif "face" in raw_val or "head" in raw_val or "avatar" in raw_val:
             target = "face"
@@ -1138,7 +1142,9 @@ def computer_settings(
             save_hud_style(target)
 
         if target == "face":
-            label = "Animated Face"
+            label = "Animated Face (FatihMakes)"
+        elif target == "particle":
+            label = "3-D Celestial Particle Sphere (Aman Kumar)"
         elif target == "reactor_classic":
             label = "Classic Mark-LVI Flat Reactor Core"
         elif target == "orb":

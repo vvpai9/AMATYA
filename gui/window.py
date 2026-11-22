@@ -2001,7 +2001,11 @@ class MainWindow(QMainWindow):
             self._wake_btns_sig.emit()
         threading.Thread(target=work, daemon=True, name="wake-state-warm").start()
 
-    def _toggle_drawer(self, checked: bool):
+    def _toggle_drawer(self, checked: bool | None = None):
+        if checked is None:
+            checked = not (hasattr(self, "_quick_drawer") and self._quick_drawer.isVisible())
+        if hasattr(self, "_drawer_btn"):
+            self._drawer_btn.setChecked(checked)
         if checked:
             self._close_controls()
             self._position_quick_drawer()
@@ -2010,7 +2014,11 @@ class MainWindow(QMainWindow):
         else:
             self._quick_drawer.hide()
 
-    def _toggle_controls(self, checked: bool):
+    def _toggle_controls(self, checked: bool | None = None):
+        if checked is None:
+            checked = not (hasattr(self, "_ctrl_drawer") and self._ctrl_drawer.isVisible())
+        if hasattr(self, "_ctrl_btn"):
+            self._ctrl_btn.setChecked(checked)
         if checked:
             self._close_setup()
             self._refresh_wake_btns()   # cheap now: the state was warmed at boot
@@ -2818,24 +2826,34 @@ class MainWindow(QMainWindow):
 
     def _refresh_hud_btn(self):
         from memory.config_manager import get_hud_style
-        face = get_hud_style() == "face"
-        # Neither state is "off", so both read as active — this is a choice
-        # between two things, not a switch with a disabled side.
-        self._hud_btn.setText("🧑  HUD: ANIMATED FACE" if face
-                              else "◉  HUD: REACTOR CORE")
+        s = get_hud_style()
+        if s == "face":
+            self._hud_btn.setText("🧑  HUD: ANIMATED FACE")
+            self._hud_btn.setToolTip("FatihMakes' animated holographic head. Tap to cycle HUD centrepiece.")
+        elif s in ("reactor_3d", "core"):
+            self._hud_btn.setText("⚛️  HUD: 3D ARC REACTOR")
+            self._hud_btn.setToolTip("FatihMakes' 3D gyroscope mechanical reactor core. Tap to cycle HUD centrepiece.")
+        elif s in ("particle", "siri_orb", "celestial", "orb_3d"):
+            self._hud_btn.setText("✨  HUD: CELESTIAL PARTICLE ORB")
+            self._hud_btn.setToolTip("Aman Kumar's 3D celestial particle sphere. Tap to cycle HUD centrepiece.")
+        elif s == "orb":
+            self._hud_btn.setText("🌐  HUD: WIREFRAME ORB")
+            self._hud_btn.setToolTip("Holographic wireframe icosahedron orb. Tap to cycle HUD centrepiece.")
+        else:
+            self._hud_btn.setText("◉  HUD: CLASSIC REACTOR")
+            self._hud_btn.setToolTip("Classic flat reactor rings. Tap to cycle HUD centrepiece.")
         self._hud_btn.setStyleSheet(btn_css("choice"))
-        self._hud_btn.setToolTip(
-            "An animated head that speaks your words and shows what JARVIS is "
-            "doing. Tap to switch to the reactor core."
-            if face else
-            "A 3-D reactor core that turns with the state and moves with your "
-            "voice. Tap to switch to the animated head.")
 
     def _toggle_hud_style(self):
-        """Swap the centrepiece. Both objects stay in memory, so the change is
-        instant and switching back costs nothing."""
+        """Cycle through all available centrepieces smoothly."""
         from memory.config_manager import get_hud_style, save_hud_style
-        want = "core" if get_hud_style() == "face" else "face"
+        curr = get_hud_style()
+        cycle = ["face", "reactor_3d", "particle", "orb", "reactor_classic"]
+        try:
+            idx = cycle.index(curr)
+            want = cycle[(idx + 1) % len(cycle)]
+        except ValueError:
+            want = "face"
         save_hud_style(want)
         try:
             self.hud.hud_style = want
@@ -2843,9 +2861,14 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._refresh_hud_btn()
-        self._log.append_log(
-            "SYS: HUD switched to the animated face." if want == "face"
-            else "SYS: HUD switched to the reactor core.")
+        labels = {
+            "face": "animated face (FatihMakes)",
+            "reactor_3d": "3D gyroscope arc reactor (FatihMakes)",
+            "particle": "3D celestial particle orb (Aman Kumar)",
+            "orb": "wireframe holographic orb",
+            "reactor_classic": "classic flat reactor",
+        }
+        self._log.append_log(f"SYS: HUD switched to the {labels.get(want, want)}.")
 
     def _toggle_ptt(self):
         from memory.config_manager import (get_push_to_talk_enabled,

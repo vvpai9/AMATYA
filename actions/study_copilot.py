@@ -11,7 +11,9 @@ import json
 from pathlib import Path
 from typing import Optional
 
-DESKTOP = Path.home() / "Desktop"
+from core.paths import get_amatya_generated_dir
+
+GENERATED_DIR = get_amatya_generated_dir()
 
 
 def study_copilot(parameters: dict, player=None, session_memory=None) -> str:
@@ -121,7 +123,7 @@ Think of this like an airport routing system: prioritizing safety margins while 
         return f"Practice quiz on '{topic}' is ready on your HUD, sir."
 
     elif action in ("cheat_sheet", "summary", "notes"):
-        sheet_path = DESKTOP / f"{topic.replace(' ', '_')}_Cheat_Sheet.md"
+        sheet_path = GENERATED_DIR / f"{topic.replace(' ', '_')}_Cheat_Sheet.md"
         content = f"""# 📑 High-Yield Cheat Sheet: {topic}
 **Prepared for:** Aman Kumar (@iamTechieAman)  
 **Category:** Academic & Technical Exam Prep  
@@ -146,7 +148,7 @@ Think of this like an airport routing system: prioritizing safety margins while 
         if player and hasattr(player, "show_content"):
             player.show_content(f"Cheat Sheet: {topic}", content)
 
-        return f"I have created a high-yield cheat sheet for '{topic}', sir. It is saved to your Desktop at {sheet_path.name}."
+        return f"I have created a high-yield cheat sheet for '{topic}', sir. It is saved in AMATYA_Generated at {sheet_path.name}."
 
     elif action in ("solve", "math", "code_problem"):
         query = problem or topic

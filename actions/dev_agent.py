@@ -12,9 +12,11 @@ def get_base_dir():
     return Path(__file__).resolve().parent.parent
 
 
+from core.paths import get_amatya_generated_dir
+
 BASE_DIR         = get_base_dir()
 API_CONFIG_PATH  = BASE_DIR / "config" / "api_keys.json"
-PROJECTS_DIR     = Path.home() / "Desktop" / "AmatyaProjects"
+PROJECTS_DIR     = get_amatya_generated_dir() / "AmatyaProjects"
 MAX_FIX_ATTEMPTS = 5
 # Model choice, timeout and fallback ladder all live in core/gemini.py.
 from core import gemini

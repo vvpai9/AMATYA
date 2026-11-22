@@ -13,6 +13,9 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from core.paths import get_amatya_generated_dir
+
+GENERATED_DIR = get_amatya_generated_dir()
 DESKTOP = Path.home() / "Desktop"
 
 
@@ -155,7 +158,7 @@ def resume_studio(parameters: dict, player=None) -> str:
         ]
         report_md = "\n".join(report)
 
-        out_file = DESKTOP / "AMATYA_Resume_Audit.md"
+        out_file = GENERATED_DIR / "AMATYA_Resume_Audit.md"
         out_file.write_text(report_md, encoding="utf-8")
 
         if player and hasattr(player, "show_content"):

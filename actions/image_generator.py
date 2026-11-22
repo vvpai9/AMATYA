@@ -15,7 +15,9 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
-DESKTOP = Path.home() / "Desktop"
+from core.paths import get_amatya_generated_dir
+
+GENERATED_DIR = get_amatya_generated_dir()
 DOWNLOADS = Path.home() / "Downloads"
 
 def generate_image(prompt: str, width: int = 1024, height: int = 1024, filename: Optional[str] = None) -> str:
@@ -30,9 +32,9 @@ def generate_image(prompt: str, width: int = 1024, height: int = 1024, filename:
     ts = int(time.time())
     if filename:
         clean_name = filename if filename.lower().endswith((".jpg", ".png", ".jpeg")) else f"{filename}.jpg"
-        dest = DESKTOP / clean_name
+        dest = get_amatya_generated_dir() / clean_name
     else:
-        dest = DESKTOP / f"amatya_gen_{ts}.jpg"
+        dest = get_amatya_generated_dir() / f"amatya_gen_{ts}.jpg"
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     

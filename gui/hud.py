@@ -294,6 +294,10 @@ class HudCanvas(QWidget):
                               v_hop=(sched[2] if sched is not None else 0.02))
         else:
             if self._reactor is not None:
+                if self.hud_style in ("particle", "celestial", "siri_orb", "orb_3d"):
+                    self._reactor.set_mode("particle")
+                else:
+                    self._reactor.set_mode("gyro")
                 self._reactor.step(dt, self.speaking,
                                    self.state in ("THINKING", "PROCESSING"), self.muted)
             # Fallback core: slow "breathing" base target, lifted by the level.
@@ -579,10 +583,16 @@ class HudCanvas(QWidget):
                 else:
                     acc = qcol(C.PRI)
             self._avatar.paint(p, cx, head_cy, r_head, main, acc, qcol(C.BG))
-        elif self._reactor is not None:
-            ext = Reactor3D.TOP + Reactor3D.BOTTOM
+        elif self.hud_style in ("particle", "celestial", "siri_orb", "orb_3d") and self._reactor is not None:
+            self._reactor.set_mode("particle")
+            r = min(W * 0.28, band_h * 0.42)
+            core_cy = band_t + band_h / 2.0
+            self._paint_core(p, cx, core_cy, r, W, band_h)
+        elif self._reactor is not None and self.hud_style != "reactor_classic":
+            self._reactor.set_mode("gyro")
+            ext = self._reactor.TOP + self._reactor.BOTTOM
             r = min(W * 0.25, band_h / ext)
-            core_cy = band_t + (band_h - ext * r) / 2.0 + Reactor3D.TOP * r
+            core_cy = band_t + (band_h - ext * r) / 2.0 + self._reactor.TOP * r
             self._paint_core(p, cx, core_cy, r, W, band_h)
         else:
             r = min(W * 0.46, band_h / 2.0)

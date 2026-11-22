@@ -275,12 +275,14 @@ def save_push_to_talk_enabled(enabled: bool) -> None:
     _save_flag("push_to_talk_enabled", enabled)
 
 
-HUD_STYLES = ("face", "reactor_3d", "reactor_classic", "orb", "core")
+HUD_STYLES = ("face", "reactor_3d", "particle", "orb", "reactor_classic", "core")
 
 
 def get_hud_style() -> str:
-    """Which centrepiece the HUD draws: 'face' (Animated Face), 'reactor_3d' (3-D Reactor Core),
-    'reactor_classic' (Classic Mark-LVI Flat Reactor Core), or 'orb' (Wireframe Holographic Orb).
+    """Which centrepiece the HUD draws: 'face' (Animated Face by FatihMakes),
+    'reactor_3d' (3-D Gyroscope Arc Reactor by FatihMakes),
+    'particle' (3-D Celestial Particle Sphere by Aman Kumar),
+    'orb' (Wireframe Holographic Orb), or 'reactor_classic' (Classic Flat Reactor).
     """
     v = str(load_api_keys().get("hud_style", "reactor_3d")).strip().lower()
     if v == "core":

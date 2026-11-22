@@ -16,13 +16,15 @@ import xml.sax.saxutils as saxutils
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-DESKTOP = Path.home() / "Desktop"
+from core.paths import get_amatya_generated_dir
+
+GENERATED_DIR = get_amatya_generated_dir()
 DOWNLOADS = Path.home() / "Downloads"
 
 def _resolve_dest(filename: str) -> Path:
     p = Path(filename).expanduser()
     if not p.is_absolute():
-        p = DESKTOP / filename
+        p = get_amatya_generated_dir() / filename
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 

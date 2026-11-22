@@ -15,9 +15,11 @@ import urllib.parse
 from pathlib import Path
 from typing import Optional
 
+from core.paths import get_amatya_generated_dir
+
 TRACKER_FILE = Path.home() / ".jarvis_job_tracker.json"
-DESKTOP = Path.home() / "Desktop"
-APPLICATIONS_DIR = DESKTOP / "AMATYA_Company_Applications"
+GENERATED_DIR = get_amatya_generated_dir()
+APPLICATIONS_DIR = GENERATED_DIR / "AMATYA_Company_Applications"
 
 CANDIDATE_PROFILE = {
     "name": "Aman Kumar",
@@ -188,9 +190,9 @@ def job_hunter(parameters: dict, player=None) -> str:
 
         summary_md += f"""
 ---
-### 📂 Application Files on Desktop:
+### 📂 Application Files in AMATYA_Generated:
 All cover letters and tailored submissions have been saved to:
-`~/Desktop/AMATYA_Company_Applications/`
+`AMATYA_Generated/AMATYA_Company_Applications/`
 
 You can send them directly via email or submit via the direct career links with your ATS Resume.
 """
@@ -205,8 +207,7 @@ You can send them directly via email or submit via the direct career links with 
         return (
             f"Sir, I have prepared tailored job applications for {len(target_companies)} top companies "
             f"including Google, Microsoft, Amazon, Turing, and Razorpay. All personalized cover letters, "
-            f"recruiter contacts, and portal links have been compiled in your Desktop folder: "
-            f"JARVIS Company Applications."
+            f"recruiter contacts, and portal links have been compiled in AMATYA_Generated/AMATYA_Company_Applications."
         )
 
     elif action == "search_jobs":

@@ -726,7 +726,8 @@ class CreatorEngine:
         """Merge multiple PDF files into a single unified PDF."""
         dest = Path(output_filename).expanduser()
         if not dest.is_absolute():
-            dest = Path.home() / "Desktop" / output_filename
+            from core.paths import get_amatya_generated_dir
+            dest = get_amatya_generated_dir() / output_filename
         dest.parent.mkdir(parents=True, exist_ok=True)
 
         try:
@@ -776,7 +777,8 @@ class CreatorEngine:
 
         dest = Path(output_filename).expanduser()
         if not dest.is_absolute():
-            dest = Path.home() / "Desktop" / output_filename
+            from core.paths import get_amatya_generated_dir
+            dest = get_amatya_generated_dir() / output_filename
         dest.parent.mkdir(parents=True, exist_ok=True)
 
         try:
