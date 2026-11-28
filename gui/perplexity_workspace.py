@@ -451,7 +451,7 @@ class PerplexityWorkspace(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._active_mode = 0
+        self._active_mode = 2
         self._last_user_query = ""
 
         self.setStyleSheet(f"background: {C.BG};")
@@ -482,7 +482,7 @@ class PerplexityWorkspace(QWidget):
         self._stack.addWidget(self._hud_container)
 
         root.addWidget(self._stack, stretch=1)
-        self.set_mode(0)
+        self.set_mode(2)
 
     def _build_top_nav(self) -> QWidget:
         nav = QWidget()

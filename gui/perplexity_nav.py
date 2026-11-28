@@ -145,7 +145,7 @@ class PerplexitySidebar(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._collapsed = False
-        self._active_mode = 0
+        self._active_mode = 2
 
         self.setFixedWidth(self.EXPANDED_WIDTH)
         self.setStyleSheet(f"""
@@ -274,7 +274,7 @@ class PerplexitySidebar(QWidget):
             self._btn_news, self._btn_library, self._btn_tasks,
             self._btn_memory, self._btn_plugins, self._btn_remote, self._btn_settings
         ]
-        self._select_mode(0)
+        self._select_mode(2)
 
     def _select_mode(self, idx: int):
         self._active_mode = idx

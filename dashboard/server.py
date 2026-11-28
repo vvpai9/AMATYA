@@ -772,6 +772,10 @@ class DashboardServer:
         self._bind_error: str = ""
         self._login_html                  = _read("login.html")
         self._app_html                    = _read("app.html")
+        try:
+            self._holo_html               = _read("holo_assistant.html")
+        except Exception:
+            self._holo_html               = ""
         self.app                          = self._build_app()
 
     # ── one-time key management ───────────────────────────────────────────
@@ -907,6 +911,44 @@ class DashboardServer:
                     .replace("__IP__", self._ip)
                     .replace("__PORT__", str(PORT)))
             return HTMLResponse(html)
+
+        @app.get("/holo", response_class=HTMLResponse)
+        async def holo_assistant_page():
+            if not self._holo_html:
+                return HTMLResponse("<h1>Spatial Hologram Assistant not installed.</h1>", status_code=404)
+            return HTMLResponse(self._holo_html)
+
+        @app.post("/api/holo/chat")
+        async def holo_chat_ep(req: Request):
+            # Allow seamless local access from 127.0.0.1/::1 or authenticated LAN clients
+            client_host = req.client.host if req.client else ""
+            is_local = client_host in ("127.0.0.1", "::1", "localhost")
+            if not is_local and not _auth(req):
+                return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+            try:
+                body = await req.json()
+            except Exception:
+                return JSONResponse({"ok": False, "error": "Invalid JSON"}, status_code=400)
+            msg = str(body.get("message") or "").strip()[:1200]
+            view = str(body.get("view") or "assembly").strip()[:40]
+            if not msg:
+                return JSONResponse({"ok": False, "error": "Empty message"}, status_code=400)
+            prompt = (
+                f"You are AMATYA, a concise, helpful spatial hologram assistant currently displaying the '{view}' "
+                f"3D hologram view (available views: exploded actuator assembly, human anatomy model, 3D orbital prop; "
+                f"gestures: index point, thumb+index pinch-drag, two-hand pinch to separate parts, open palm to wake). "
+                f"Reply clearly in 1-3 sentences to the user: {msg}"
+            )
+            def _ask():
+                from core import gemini
+                return gemini.text(prompt, tier=gemini.FAST)
+            try:
+                ans = await asyncio.to_thread(_ask)
+            except Exception:
+                ans = None
+            if not ans:
+                return JSONResponse({"ok": False, "error": "Model unavailable"}, status_code=503)
+            return JSONResponse({"ok": True, "reply": ans.strip()})
 
         @app.post("/login")
         async def login(req: Request):

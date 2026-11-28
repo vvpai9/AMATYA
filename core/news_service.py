@@ -282,15 +282,36 @@ def fetch_topic_news(topic: str, location: str = "") -> list[dict[str, str]]:
 
 # ── Outage Monitor (Statuspage APIs, Downdetector, HTTP Probes & Incidents) ──
 
+_RESOLVED_KWS = (
+    "restores", "restored", "resolved", "back online", "fixed", "recovery", "recovers",
+    "how to", "why was", "in a week", "years ago", "hear it crying", "not working for you",
+)
+
+def _is_recent_incident(pub_date_str: str, max_age_hours: float = 24.0) -> bool:
+    """Return True if publication date is within max_age_hours (default 24h)."""
+    if not pub_date_str:
+        return True
+    try:
+        from email.utils import parsedate_to_datetime
+        from datetime import timezone
+        dt = parsedate_to_datetime(pub_date_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        age_hours = (now - dt).total_seconds() / 3600.0
+        return 0 <= age_hours <= max_age_hours
+    except Exception:
+        return True
+
 def fetch_downdetector_outages() -> list[dict[str, Any]]:
-    """Scan Downdetector incident reports and trending user disruption alerts."""
+    """Scan Downdetector incident reports and trending user disruption alerts (past 24h)."""
     incidents = []
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     }
-    # 1. Google News Downdetector search
+    # 1. Google News Downdetector search (scoped to past 24 hours)
     try:
-        url = "https://news.google.com/rss/search?q=Downdetector+outage+OR+down&hl=en-US&gl=US&ceid=US:en"
+        url = "https://news.google.com/rss/search?q=Downdetector+outage+OR+down+when:1d&hl=en-US&gl=US&ceid=US:en"
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=3.5) as resp:
             root = ET.fromstring(resp.read())
@@ -298,7 +319,12 @@ def fetch_downdetector_outages() -> list[dict[str, Any]]:
                 title = it.find("title").text if it.find("title") is not None else ""
                 link = it.find("link").text if it.find("link") is not None else ""
                 pubDate = it.find("pubDate").text if it.find("pubDate") is not None else ""
-                if any(w in title.lower() for w in ("outage", "down", "disruption", "issues", "problem", "glitch", "recovers")):
+                t_lower = title.lower()
+                if any(r in t_lower for r in _RESOLVED_KWS):
+                    continue
+                if not _is_recent_incident(pubDate, max_age_hours=24.0):
+                    continue
+                if any(w in t_lower for w in ("outage", "down", "disruption", "issues", "problem", "glitch")):
                     incidents.append({
                         "title": title,
                         "link": link,
@@ -313,11 +339,18 @@ def fetch_downdetector_outages() -> list[dict[str, Any]]:
         from ddgs import DDGS
         ddgs = DDGS()
         for r in ddgs.news("downdetector outage down", max_results=8):
+            title = r.get("title", "")
+            t_lower = title.lower()
+            pubDate = r.get("date", "")
+            if any(r_kw in t_lower for r_kw in _RESOLVED_KWS):
+                continue
+            if not _is_recent_incident(pubDate, max_age_hours=24.0):
+                continue
             incidents.append({
-                "title": r.get("title", ""),
+                "title": title,
                 "link": r.get("url", ""),
                 "source": r.get("source", "Downdetector"),
-                "pubDate": r.get("date", ""),
+                "pubDate": pubDate,
             })
     except Exception:
         pass
@@ -336,15 +369,20 @@ def fetch_downdetector_outages() -> list[dict[str, Any]]:
 
 
 def fetch_trending_outages() -> list[dict[str, str]]:
-    """Scan news feeds for breaking and active global cloud/service outages."""
+    """Scan news feeds for breaking and active global cloud/service outages (past 24h)."""
     try:
         articles = _fetch_rss(
-            "https://news.google.com/rss/search?q=outage+down+service+issues&hl=en-US&gl=US&ceid=US:en"
+            "https://news.google.com/rss/search?q=outage+down+service+issues+when:1d&hl=en-US&gl=US&ceid=US:en"
         )
         incidents = []
         keywords = ("outage", "down", "offline", "disruption", "crash", "issues", "problem")
         for a in articles:
             title_lower = (a.get("clean_title") or a.get("title") or "").lower()
+            pubDate = a.get("published") or a.get("pubDate") or ""
+            if any(r in title_lower for r in _RESOLVED_KWS):
+                continue
+            if not _is_recent_incident(pubDate, max_age_hours=24.0):
+                continue
             if any(k in title_lower for k in keywords):
                 incidents.append(a)
         return incidents[:3]
@@ -359,6 +397,7 @@ def check_service_status(service_name: str, domain: str) -> dict[str, Any]:
     is_up = True
     status_label = "Operational"
     err_msg = ""
+    statuspage_confirmed = False
 
     # 1. Official status API (e.g. Anthropic, OpenAI, Cloudflare, GitHub, Discord, Reddit)
     status_api = KNOWN_STATUS_APIS.get(service_name)
@@ -368,7 +407,7 @@ def check_service_status(service_name: str, domain: str) -> dict[str, Any]:
                 status_api,
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AMATYA-Monitor/1.0"},
             )
-            with urllib.request.urlopen(req, timeout=2.5) as resp:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 st = data.get("status", {})
                 ind = str(st.get("indicator", "none")).lower()
@@ -377,37 +416,50 @@ def check_service_status(service_name: str, domain: str) -> dict[str, Any]:
                     is_up = False
                     status_label = "OUTAGE"
                     err_msg = f"Status API: {desc or ind.title()}"
+                    statuspage_confirmed = True
                 elif ind in ("minor", "degraded"):
+                    is_up = True
                     status_label = "DEGRADED"
                     err_msg = f"Degraded: {desc or ind.title()}"
+                    statuspage_confirmed = True
+                elif ind in ("none", "operational"):
+                    is_up = True
+                    status_label = "Operational"
+                    statuspage_confirmed = True
         except Exception:
             pass
 
-    # 2. HTTP / SSL Probe with strict timeout (not just TCP socket SYN)
-    if is_up:
+    # 2. HTTP / SSL Probe with resilient fallback
+    if not statuspage_confirmed:
         try:
             url = f"https://{domain}"
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AMATYA-Monitor/1.0"},
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AMATYA-Monitor/1.0 (KHTML, like Gecko)"},
             )
             with urllib.request.urlopen(req, timeout=3.5) as resp:
-                pass
+                is_up = True
+                status_label = "Operational"
         except urllib.error.HTTPError as he:
             if he.code in (500, 502, 503, 504):
                 is_up = False
                 status_label = "OUTAGE"
                 err_msg = f"HTTP {he.code} {he.reason}"
+            else:
+                # 2xx, 3xx, 4xx (403 bot challenge, 401, 404, etc.) indicate server is running
+                is_up = True
+                status_label = "Operational"
         except Exception as exc:
-            # Check TCP port 443 before declaring full failure
+            # Client socket timeout / handshake latency — check TCP port 443 before deciding
             try:
                 with socket.create_connection((domain, 443), timeout=2.0):
-                    status_label = "DEGRADED"
-                    err_msg = "SSL handshake latency / Slow response"
+                    is_up = True
+                    status_label = "Operational"
             except Exception:
-                is_up = False
-                status_label = "OUTAGE"
-                err_msg = str(exc)
+                # Single client probe timeout is NOT evidence of worldwide server down
+                is_up = True
+                status_label = "DEGRADED"
+                err_msg = "Latency / slow client connection"
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
@@ -488,29 +540,42 @@ def check_all_outages() -> dict[str, Any]:
     trend_th.start()
     dd_th.start()
 
-    deadline = time.time() + 4.0
+    deadline = time.time() + 6.0
     for t in threads:
-        rem = max(0.02, deadline - time.time())
+        rem = max(0.05, deadline - time.time())
         t.join(timeout=rem)
 
-    rem_extra = max(0.02, deadline - time.time())
+    rem_extra = max(0.05, deadline - time.time())
     trend_th.join(timeout=rem_extra)
     dd_th.join(timeout=rem_extra)
 
-    # Any service that didn't complete within timeout is considered timed out / degraded
+    # Any service that didn't complete within timeout: keep previous state or mark Operational
     for name, domain in MONITORED_SERVICES.items():
         if name not in results:
-            results[name] = {
-                "service": name,
-                "domain": domain,
-                "is_up": False,
-                "status": "OUTAGE",
-                "latency_ms": 3800.0,
-                "down_since": time.time(),
-                "duration_seconds": 0,
-                "duration_str": "Just detected",
-                "error": "Connection timed out (>3.8s)",
-            }
+            prev = _OUTAGE_HISTORY.get(name)
+            if prev and prev.get("is_up") is not None:
+                results[name] = prev
+            else:
+                results[name] = {
+                    "service": name,
+                    "domain": domain,
+                    "is_up": True,
+                    "status": "Operational",
+                    "latency_ms": 0.0,
+                    "down_since": 0.0,
+                    "duration_seconds": 0,
+                    "duration_str": "",
+                    "error": "",
+                }
+
+    # Sanity check: If 3 or more independent services appear down simultaneously,
+    # it indicates client-side network latency/DNS delays, NOT concurrent global outages.
+    active_downs = [item for item in results.values() if not item.get("is_up")]
+    if len(active_downs) >= 3:
+        for item in active_downs:
+            item["is_up"] = True
+            item["status"] = "DEGRADED (Client Network Latency)"
+            item["error"] = "Local client network latency / probe timeout"
 
     # Correlate Downdetector alerts with monitored services
     SERVICE_KEYWORDS = {
@@ -536,13 +601,19 @@ def check_all_outages() -> dict[str, Any]:
         if svc_name in results:
             for inc in downdetector_incidents:
                 t_lower = inc["title"].lower()
+                if any(r in t_lower for r in _RESOLVED_KWS):
+                    continue
+                if not _is_recent_incident(inc.get("pubDate", ""), max_age_hours=24.0):
+                    continue
                 if any(kw in t_lower for kw in kws) and any(w in t_lower for w in ("down", "outage", "disruption", "issues", "problem")):
                     curr = results[svc_name]
                     curr["downdetector_alert"] = True
                     curr["downdetector_headline"] = inc["title"]
                     curr["downdetector_link"] = inc.get("link", "")
-                    curr["is_up"] = False
-                    curr["status"] = "OUTAGE (Downdetector)"
+                    if curr.get("is_up") is False:
+                        curr["status"] = "OUTAGE (Downdetector)"
+                    else:
+                        curr["status"] = "DEGRADED (Downdetector Alert)"
                     curr["error"] = f"Downdetector: {inc['title']}"
                     break
 
@@ -615,7 +686,7 @@ def generate_news_briefing(
 
     for th in threads:
         th.join(timeout=4.0)
-    outage_th.join(timeout=4.5)
+    outage_th.join(timeout=6.5)
 
     services_map = scan_res.get("services", {})
     active_outages = scan_res.get("active_outages", [])

@@ -136,7 +136,7 @@ class MainWindow(QMainWindow):
         if _ui_color and _ui_color.lower() != DEFAULT_UI_COLOR:
             apply_ui_accent(_ui_color)
 
-        self.setWindowTitle(f"{_display} — {APP_VERSION}")
+        self.setWindowTitle(_display if _display == APP_VERSION else f"{_display} — {APP_VERSION}")
         screen = QApplication.primaryScreen().availableGeometry()
         w = max(1120, min(screen.width() - 40, 1340))
         h = max(720, min(screen.height() - 60, 840))
@@ -495,6 +495,9 @@ class MainWindow(QMainWindow):
         sc_m2.activated.connect(lambda: self._workspace.set_mode(2))
         sc_new = QShortcut(QKeySequence("Ctrl+K"), self)
         sc_new.activated.connect(self._on_new_chat)
+
+        # Launch directly into Voice HUD mode (mode 2)
+        self._on_sidebar_mode(2)
 
     def _show_camera_frame(self, img_bytes: bytes):
         """Slot — display camera preview overlay (main thread)."""
@@ -1397,7 +1400,7 @@ class MainWindow(QMainWindow):
 
     def _build_header(self) -> QWidget:
         w = HeaderBar()
-        w.setFixedHeight(48)
+        w.setFixedHeight(52)
         self._header = w
         lay = QHBoxLayout(w)
         lay.setContentsMargins(14, 0, 14, 0)
@@ -1408,12 +1411,12 @@ class MainWindow(QMainWindow):
         name_col.setSpacing(0)
         display = self._assistant_name.upper()
         self._title_lbl = QLabel(display)
-        self._title_lbl.setFont(px_font(13, QFont.Weight.Bold, spacing=2.0))
+        self._title_lbl.setFont(px_font(15, QFont.Weight.Bold, spacing=2.0))
         self._title_lbl.setStyleSheet(f"color: {C.WHITE}; background: transparent;")
         self._title_lbl.setToolTip(self._subtitle(display))
         name_col.addWidget(self._title_lbl)
-        self._sub_lbl = QLabel(f"{APP_VERSION}")
-        self._sub_lbl.setFont(px_font(8, QFont.Weight.DemiBold, spacing=1.2))
+        self._sub_lbl = QLabel("UNIVERSAL AI COMPANION" if display == "AMATYA" else f"{APP_VERSION}")
+        self._sub_lbl.setFont(px_font(9.5, QFont.Weight.DemiBold, spacing=1.2))
         self._sub_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
         name_col.addWidget(self._sub_lbl)
         lay.addLayout(name_col)
@@ -1426,12 +1429,12 @@ class MainWindow(QMainWindow):
             btn = QPushButton(label)
             btn.setFixedHeight(28)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFont(px_font(11, QFont.Weight.DemiBold))
+            btn.setFont(px_font(12, QFont.Weight.DemiBold))
             btn.clicked.connect(lambda _, i=idx: self._on_sidebar_mode(i))
             self._header_mode_pills.append(btn)
             lay.addWidget(btn)
 
-        self._update_header_mode_pills(0)
+        self._update_header_mode_pills(2)
         lay.addStretch()
 
         # Engine Status Pill (clickable to open engine & providers overlay)
@@ -1462,7 +1465,7 @@ class MainWindow(QMainWindow):
         self._sources_toggle_btn = QPushButton("◨ Sources")
         self._sources_toggle_btn.setFixedHeight(26)
         self._sources_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._sources_toggle_btn.setFont(px_font(10, QFont.Weight.DemiBold))
+        self._sources_toggle_btn.setFont(px_font(11.5, QFont.Weight.DemiBold))
         self._sources_toggle_btn.setStyleSheet(f"""
             QPushButton {{
                 background: {C.PANEL};
@@ -1481,7 +1484,7 @@ class MainWindow(QMainWindow):
 
         # Upload Button
         self._upload_btn = QPushButton("📎 Upload")
-        self._upload_btn.setFont(px_font(10, QFont.Weight.DemiBold))
+        self._upload_btn.setFont(px_font(11.5, QFont.Weight.DemiBold))
         self._upload_btn.setFixedHeight(26)
         self._upload_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._upload_btn.setStyleSheet(f"""
@@ -1502,12 +1505,8 @@ class MainWindow(QMainWindow):
         self._upload_btn.clicked.connect(self._prompt_upload)
         lay.addWidget(self._upload_btn)
 
-        # Two drawers: Setup (gear) and Controls (sliders)
-        self._drawer_btn = IconButton("gear", 28)
-        self._drawer_btn.setCheckable(True)
-        self._drawer_btn.setToolTip("Setup — engine, keys, memory, plugins")
-        self._drawer_btn.clicked.connect(self._toggle_drawer)
-        lay.addWidget(self._drawer_btn)
+        # Single controls drawer button (sliders) in header; settings is on sidebar
+        self._drawer_btn = None
 
         self._ctrl_btn = IconButton("sliders", 28)
         self._ctrl_btn.setCheckable(True)
@@ -1516,19 +1515,19 @@ class MainWindow(QMainWindow):
         lay.addWidget(self._ctrl_btn)
 
         clock_col = QVBoxLayout()
-        clock_col.setSpacing(0)
+        clock_col.setSpacing(1)
         self._clock_lbl = QLabel("00:00:00")
-        self._clock_lbl.setFont(px_font(13, QFont.Weight.Normal, mono=True))
-        self._clock_lbl.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
+        self._clock_lbl.setFont(px_font(14, QFont.Weight.Bold, mono=True))
+        self._clock_lbl.setStyleSheet(f"color: {C.WHITE}; background: transparent;")
         self._clock_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         clock_col.addWidget(self._clock_lbl)
         self._date_lbl = QLabel("")
-        self._date_lbl.setFont(px_font(8, QFont.Weight.Normal))
-        self._date_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        self._date_lbl.setFont(px_font(10.5, QFont.Weight.DemiBold))
+        self._date_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
         self._date_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         clock_col.addWidget(self._date_lbl)
         lay.addLayout(clock_col)
-        lay.addSpacing(2)
+        lay.addSpacing(4)
 
         self._fs_btn = IconButton("expand", 28)
         self._fs_btn.setToolTip("Fullscreen  [F11]")
@@ -1567,8 +1566,8 @@ class MainWindow(QMainWindow):
                 """)
 
     def _tick_clock(self):
-        self._clock_lbl.setText(time.strftime("%H:%M:%S"))
-        self._date_lbl.setText(time.strftime("%a %d %b %Y"))
+        self._clock_lbl.setText(time.strftime("%I:%M:%S %p %Z"))
+        self._date_lbl.setText(time.strftime("%a, %d %b %Y"))
 
     @staticmethod
     def _subtitle(display: str) -> str:
@@ -1921,6 +1920,7 @@ class MainWindow(QMainWindow):
 
         _btn("🔑  GEMINI API KEY", self._show_setup, self._BTN_PRI)
         _btn("◉  REMOTE CONTROL", self._open_remote, self._BTN_PRI)
+        _btn("✦  HOLOGRAM STUDIO", self._open_holo_studio, self._BTN_PRI)
         _btn("⊞  CREATE DESKTOP SHORTCUT", self._create_desktop_shortcut)
         self._autostart_btn = _btn("◉  AUTO-START: OFF", self._toggle_autostart)
         _btn("⚙  CUSTOMISE ASSISTANT", self._open_customize)
@@ -2004,7 +2004,7 @@ class MainWindow(QMainWindow):
     def _toggle_drawer(self, checked: bool | None = None):
         if checked is None:
             checked = not (hasattr(self, "_quick_drawer") and self._quick_drawer.isVisible())
-        if hasattr(self, "_drawer_btn"):
+        if hasattr(self, "_drawer_btn") and self._drawer_btn:
             self._drawer_btn.setChecked(checked)
         if checked:
             self._close_controls()
@@ -2031,7 +2031,7 @@ class MainWindow(QMainWindow):
     def _close_setup(self):
         if hasattr(self, "_quick_drawer"):
             self._quick_drawer.hide()
-        if hasattr(self, "_drawer_btn"):
+        if hasattr(self, "_drawer_btn") and self._drawer_btn:
             self._drawer_btn.setChecked(False)
 
     def _close_controls(self):
@@ -2049,7 +2049,23 @@ class MainWindow(QMainWindow):
 
     def _position_quick_drawer(self):
         if hasattr(self, "_quick_drawer"):
-            self._place_drawer(self._quick_drawer, 12)
+            cw = self.centralWidget()
+            _W = 250
+            self._quick_drawer.setFixedWidth(_W)
+            self._quick_drawer.adjustSize()
+            dh = self._quick_drawer.sizeHint().height()
+            left = 12
+            top = self._header.height() + 4 if hasattr(self, "_header") else 60
+            if hasattr(self, "_sidebar") and hasattr(self._sidebar, "_btn_settings"):
+                try:
+                    btn = self._sidebar._btn_settings
+                    pos = btn.mapTo(cw, QPoint(0, 0))
+                    left = max(8, min(cw.width() - _W - 8, pos.x() + btn.width() + 6))
+                    top = max(self._header.height() + 4 if hasattr(self, "_header") else 60,
+                              min(cw.height() - dh - 8, pos.y() + btn.height() - dh))
+                except Exception:
+                    pass
+            self._quick_drawer.setGeometry(left, top, _W, dh)
 
     def _position_ctrl_drawer(self):
         # Under its own header button rather than under the other one's.
@@ -2583,7 +2599,7 @@ class MainWindow(QMainWindow):
     def _build_footer(self) -> QWidget:
         self._status_strip = StatusStrip()
         self._status_strip.set_right(
-            "F4 MUTE   ·   F11 FULLSCREEN   ·   ESC INTERRUPT   ·   BY FATIHMAKES")
+            "F4 MUTE   ·   F11 FULLSCREEN   ·   ESC INTERRUPT")
         self._refresh_status_strip()
         return self._status_strip
 
@@ -2632,6 +2648,20 @@ class MainWindow(QMainWindow):
     def notify_phone_connected(self) -> None:
         if self._remote_overlay and self._remote_overlay.isVisible():
             self._remote_overlay.mark_connected()
+
+    def _open_holo_studio(self):
+        self._close_setup()
+        import webbrowser
+        from actions.holo_assistant import get_holo_url
+        url = get_holo_url()
+        if not url:
+            self._log.append_log("SYS: Spatial Hologram Assistant file not found.")
+            return
+        try:
+            webbrowser.open(url)
+            self._log.append_log(f"SYS: Opened Spatial Hologram Studio ({url})")
+        except Exception as exc:
+            self._log.append_log(f"SYS: Could not open Hologram Studio: {exc}")
 
     def _open_remote(self):
         if not self.on_remote_clicked:
@@ -3012,7 +3042,7 @@ class MainWindow(QMainWindow):
         """Update all name/theme-dependent UI elements and persist to config."""
         self._assistant_name = name.strip() or "JARVIS"
         display = self._assistant_name.upper()
-        self.setWindowTitle(f"{display} — {APP_VERSION}")
+        self.setWindowTitle(display if display == APP_VERSION else f"{display} — {APP_VERSION}")
         self._title_lbl.setText(display)
         self._title_lbl.setToolTip(self._subtitle(display))
         self._log._ai_name_lc = self._assistant_name.lower()

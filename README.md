@@ -194,6 +194,15 @@ AMATYA operates natively across all major desktop environments by detecting the 
 - **Academic Study Copilot & Tutor (`actions/study_copilot.py`):** Feynman-technique concept explanations, interactive active-recall quizzes, step-by-step problem solving, and high-yield study cheat sheets.
 - **Multi-Modal Generation Studio (`actions/image_generator.py`, `actions/video_studio.py`, `actions/media_downloader.py`, `actions/music_recognition.py`):** AI artwork synthesis via FLUX, cinematic HUD motion clips (`AMATYA_Generated/videos/`), YouTube/web media downloads (`AMATYA_Generated/downloads/`), and ambient music recognition.
 - **Personal Concierge & Self-Learning Butler (`actions/concierge_service.py`, `actions/self_learning.py`):** Multi-day travel itineraries, flight/hotel logistics, dining recommendations, and autonomous skill acquisition that creates persistent user-defined rules and custom actions.
+- **Autonomous J.A.R.V.I.S. Operational Protocols & Chief of Staff (`actions/jarvis_protocols.py`, `actions/executive_assistant.py`, `core/jarvis_guardian.py`):**
+  - Single-command multi-subsystem protocols: **House Party** (parallel full-system sweep), **Clean Slate** (safe non-destructive workstation reset), **Lullaby** (quiet standby watch), **Red Alert** (Ultron-defense security lockdown), **Workshop** (engineering + Spatial Hologram Studio), **Morning Routine**, **Deep Work** (timed focus gatekeeper), and **Status Report**.
+  - Human-grade Executive Assistant: daily time-blocked planning (`plan_day`), meeting prep dossiers (`prep_meeting`), persistent commitment & follow-up tracking (`memory/executive_commitments.json`), first-principles decision advisory (`advise_decision`), end-of-day debriefs, and proactive Guardian nudges.
+- **Spatial Hologram Assistant Studio (`dashboard/static/holo_assistant.html`, `actions/holo_assistant.py`, `/holo`):** Integrated from Mark-LVII PR #189 — interactive browser spatial HUD featuring an exploded 3D actuator assembly, synthetic human anatomy hologram, Three.js 3D orbital prop, MediaPipe camera hand tracking with adaptive low-pass filter smoothing, paper print setup, live news, OpenStreetMap, and live AMATYA Gemini chat bridge (`/api/holo/chat`).
+- **Specialist Intelligence, Maps, Travel, Notes & Media Suite (contributed by Aman Kumar):**
+  - **Specialist Orchestrator (`actions/specialist_intelligence.py`, `core/specialists/`):** Domain-focused reasoning personas (Advisor, Philosopher, Space, Astrology, Mythology, Face/Age/Voice, Universal ID) with context resolution, barge-in, and emotional intelligence.
+  - **Google Maps & Travel Booking (`actions/google_maps.py`, `core/google_maps_engine.py`, `actions/travel_booking.py`):** Place lookup, routes, distance/ETA, hotels, flights, and trip planning.
+  - **Quick Notes, Writing Assistant, Download Manager & Media Search (`actions/quick_notes.py`, `actions/writing_assistant.py`, `actions/download_manager.py`, `actions/media_search.py`, `core/file_tracker.py`):** Voice-captured notes synced to `AMATYA_Generated/AMATYA_Notes.md`, professional writing/polishing, tracked downloads, and unified media search.
+  - **Crash Guard & Dynamic Multilingual Detection (`core/crash_guard.py`, `core/language_detector.py`):** Resilient exception recovery and dynamic language detection.
 
 ---
 
@@ -241,16 +250,12 @@ pip install -r requirements.txt
 #### Step 1: Prerequisites
 - Install **Python 3.11 or 3.12** from [python.org](https://www.python.org/downloads/) (check *"Add python.exe to PATH"* during installation).
 - Install **Git for Windows** from [git-scm.com](https://git-scm.com/).
-- Install the required **[Microsoft Visual C++ Redistributable (2015–2022)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)** ([Direct download: vc_redist.x64.exe](https://aka.ms/vs/17/release/vc_redist.x64.exe)) or via winget:
-  ```powershell
-  winget install Microsoft.VCRedist.2015+.x64
-  ```
 - Install **Zoxide** for lightning-fast directory navigation via winget:
   ```powershell
   winget install ajeetdsouza.zoxide
   ```
+- Ensure **Visual C++ Redistributable 2015–2022** is installed.
 - Ensure microphone permissions are enabled under: `Settings → Privacy & security → Microphone → Let desktop apps access your microphone`.
-- 📖 **Detailed Documentation:** For more detailed setup guides, architecture breakdowns, and feature walkthroughs, refer to the **[`docs/`](./docs)** folder (including the [User Guide](./docs/user_guide/) and [Getting Started](./docs/user_guide/GETTING_STARTED.md)).
 
 #### Step 2: Clone & Set Up Virtual Environment (PowerShell)
 ```powershell
@@ -387,6 +392,12 @@ PYTHONPATH=. ./AMATYA/bin/pytest tests/test_amatya_suite.py
 
 # Feature improvements & Mark-LVII integration tests
 PYTHONPATH=. ./AMATYA/bin/pytest tests/test_feature_improvements.py
+
+# Upstream PR #184 audit fixes & PR #189 Spatial Hologram tests
+PYTHONPATH=. ./AMATYA/bin/pytest tests/test_audit_fixes.py
+
+# Autonomous J.A.R.V.I.S. Protocols, Guardian & Executive Assistant tests
+PYTHONPATH=. ./AMATYA/bin/pytest tests/test_jarvis_capabilities.py
 ```
 
 ---

@@ -18,6 +18,7 @@ from typing import Optional
 from core.paths import get_amatya_generated_dir
 
 TRACKER_FILE = Path.home() / ".jarvis_job_tracker.json"
+DESKTOP = Path.home() / "Desktop"
 GENERATED_DIR = get_amatya_generated_dir()
 APPLICATIONS_DIR = GENERATED_DIR / "AMATYA_Company_Applications"
 
@@ -34,7 +35,7 @@ CANDIDATE_PROFILE = {
         "Django", "Node.js", "AWS", "Google Cloud", "PostgreSQL", "Docker",
         "Cybersecurity Fundamentals", "REST APIs", "AI Prompt Engineering"
     ],
-    "resume_path": str(DESKTOP / "Aman_Kumar_ATS_Resume.pdf")
+    "resume_path": str((GENERATED_DIR / "Aman_Kumar_ATS_Resume.pdf") if (GENERATED_DIR / "Aman_Kumar_ATS_Resume.pdf").exists() else (DESKTOP / "Aman_Kumar_ATS_Resume.pdf"))
 }
 
 

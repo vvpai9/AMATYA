@@ -1057,7 +1057,7 @@ class StatusStrip(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(26)
+        self.setFixedHeight(30)
         self._items: list[tuple[str, str]] = []
         self._right = ""
 
@@ -1080,7 +1080,7 @@ class StatusStrip(QWidget):
         p.fillRect(self.rect(), qcol(C.SIDEBAR))
         p.setPen(QPen(qcol(C.BORDER), 1))
         p.drawLine(QLineF(0, 0.5, W, 0.5))
-        p.setFont(px_font(9.5, QFont.Weight.DemiBold, spacing=1.4))
+        p.setFont(px_font(11.5, QFont.Weight.DemiBold, spacing=1.4))
         fm = p.fontMetrics()
         right_w = fm.horizontalAdvance(self._right) + 14
         x = 14.0

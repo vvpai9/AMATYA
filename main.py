@@ -2560,6 +2560,28 @@ class AmatyaLive:
             if speaking:
                 continue
 
+            # High-signal JARVIS Guardian checks (urgent commitments, critical alerts, wellness)
+            try:
+                from core.jarvis_guardian import get_guardian
+                guardian = get_guardian()
+                if guardian.quiet_mode:
+                    continue
+                g_notices = await asyncio.to_thread(guardian.evaluate_proactive_checks)
+                if g_notices and (time.monotonic() - self._last_user_speech) >= 20:
+                    notice_prompt = (
+                        "Proactive JARVIS Guardian notice:\n"
+                        + "\n".join(f"- {n}" for n in g_notices[:2])
+                        + "\n\nDeliver this calmly and concisely in one brief sentence as a trusted personal assistant."
+                    )
+                    await self.session.send_client_content(
+                        turns={"role": "user", "parts": [{"text": notice_prompt}]},
+                        turn_complete=True,
+                    )
+                    print("[AMATYA] JARVIS Guardian proactive notice sent.")
+                    continue
+            except Exception as e:
+                print(f"[Guardian] ⚠️ {e}")
+
             if not self._proactive.should_trigger(self._last_user_speech):
                 continue
 
