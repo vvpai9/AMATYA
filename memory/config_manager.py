@@ -726,3 +726,61 @@ def save_providers(mode: str = None, pipeline: dict = None, sidecar: str = None,
 
     data["providers"] = block
     CONFIG_FILE.write_text(_encrypt_and_encode_config(data), encoding="utf-8")
+
+
+# ── Service API Keys (Google Maps, AI Trading, Travel, WhatsApp, Specialist) ──
+
+SERVICE_API_KEY_SPECS: dict[str, tuple[str, str]] = {
+    "google_maps": ("google_maps_api_key", "GOOGLE_MAPS_API_KEY"),
+    "ai_trading_alphavantage": ("alpha_vantage_api_key", "ALPHA_VANTAGE_API_KEY"),
+    "ai_trading_finnhub": ("finnhub_api_key", "FINNHUB_API_KEY"),
+    "ai_trading_binance": ("binance_api_key", "BINANCE_API_KEY"),
+    "travel_amadeus_key": ("amadeus_api_key", "AMADEUS_API_KEY"),
+    "travel_amadeus_secret": ("amadeus_api_secret", "AMADEUS_API_SECRET"),
+    "travel_rapidapi": ("rapidapi_travel_key", "RAPIDAPI_TRAVEL_KEY"),
+    "whatsapp_phone_id": ("whatsapp_phone_id", "WHATSAPP_PHONE_ID"),
+    "whatsapp_access_token": ("whatsapp_access_token", "WHATSAPP_ACCESS_TOKEN"),
+    "whatsapp_default_recipient": ("whatsapp_default_recipient", "WHATSAPP_DEFAULT_RECIPIENT"),
+    "specialist_intelligence": ("specialist_api_key", "SPECIALIST_API_KEY"),
+}
+
+
+def get_service_key(service_id: str) -> str | None:
+    """Resolve a service API key from environment variable or config/api_keys.json."""
+    import os
+
+    spec = SERVICE_API_KEY_SPECS.get(service_id)
+    if spec is None:
+        cfg_key, env_key = service_id, service_id.upper()
+    else:
+        cfg_key, env_key = spec
+
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val:
+        return env_val
+
+    cfg = load_api_keys()
+    val = cfg.get(cfg_key)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+
+    # Fallback: specialist_intelligence can reuse gemini_api_key when dedicated key is unset
+    if service_id == "specialist_intelligence":
+        return get_gemini_key()
+    return None
+
+
+def save_service_key(service_id: str, value: str) -> None:
+    """Persist a service API key into config/api_keys.json safely."""
+    ensure_config_dir()
+    spec = SERVICE_API_KEY_SPECS.get(service_id)
+    cfg_key = spec[0] if spec else service_id
+    data = load_api_keys()
+    data[cfg_key] = str(value or "").strip()
+    CONFIG_FILE.write_text(_encrypt_and_encode_config(data), encoding="utf-8")
+
+
+def get_service_keys_status() -> dict[str, bool]:
+    """Return configured/unconfigured boolean status for all registered service keys (no secrets)."""
+    return {sid: bool(get_service_key(sid)) for sid in SERVICE_API_KEY_SPECS}
+

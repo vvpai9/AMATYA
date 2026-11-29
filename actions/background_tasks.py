@@ -97,6 +97,39 @@ def background_tasks(parameters: dict, player=None) -> str:
         return outcome.failed("background_tasks", "no such task" if tid else "there is no task to act on")
 
     if action in ("status", "progress", "update"):
+        # When no specific task_id is requested and multiple active tasks exist,
+        # concatenate progress updates across ALL active background tasks.
+        active_tasks = [t for t in tasks if t["status"] in ACTIVE]
+        if not tid and len(active_tasks) > 1:
+            sections: list[str] = []
+            spoken_parts: list[str] = []
+            for t in active_tasks:
+                rec = [e["text"] for e in t.get("events") or [] if e["kind"] in ("progress", "tool")][-3:]
+                rec_str = " | ".join(rec) if rec else "Active, executing steps..."
+                sections.append(
+                    f"## {t['title']} (`{t['id']}`)\n"
+                    f"- **Agent:** `{t['agent']}` | **Status:** `{t['status'].upper()}` | "
+                    f"**Elapsed:** {_minutes(t)} | **Rounds:** {t['used']['rounds']}/{t['budget']['rounds']}\n"
+                    f"- **Recent:** {rec_str}"
+                )
+                spoken_parts.append(f"{t['title']} ({t['status']}, {_minutes(t)}): {rec_str}")
+
+            concatenated = "\n\n".join(sections)
+            if player and hasattr(player, "show_content"):
+                try:
+                    player.show_content(
+                        f"Tasks Progress ({len(active_tasks)} Active)",
+                        f"# ⏳ Background Tasks Progress ({len(active_tasks)} Active)\n\n{concatenated}\n",
+                    )
+                except Exception:
+                    pass
+            return outcome.done(
+                "background_tasks",
+                active_count=len(active_tasks),
+                task_ids=[t["id"] for t in active_tasks],
+                progress=" || ".join(spoken_parts),
+            )
+
         recent = [e["text"] for e in task.get("events") or [] if e["kind"] in ("progress", "tool")][-4:]
         recent_str = " | ".join(recent) if recent else "Active, executing steps..."
 
@@ -166,7 +199,7 @@ TOOL = {
         "type": "OBJECT",
         "properties": {
             "action": {"type": "STRING",
-                       "enum": ["start", "list", "status", "result", "finish", "cancel", "steer", "agents"]},
+                       "enum": ["start", "list", "status", "progress", "update", "result", "finish", "cancel", "steer", "agents"]},
             "task": {"type": "STRING", "description": "for start: the whole task, self-contained"},
             "agent": {"type": "STRING", "description": "for start: researcher | general"},
             "minutes": {"type": "INTEGER", "description": "for start: time budget in minutes"},

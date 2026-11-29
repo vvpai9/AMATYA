@@ -106,7 +106,20 @@ def specialist_intelligence(parameters: dict, player=None, session_memory=None) 
                 player.write_log(f"SPECIALIST: {src} answered inquiry.")
             return resp
 
-        # Fallback query
+        # Fallback through core.gemini using configured specialist/Gemini API key
+        try:
+            from core import gemini
+            prompt = (
+                f"You are AMATYA's {domain or 'Specialist'} intelligence module. "
+                f"Provide a concise, authoritative answer to: {effective_query}"
+            )
+            ai_resp = gemini.text(prompt, tier=gemini.FAST)
+            if ai_resp:
+                if player and hasattr(player, "show_content"):
+                    player.show_content(f"JARVIS — {domain or 'Specialist'}", ai_resp)
+                return ai_resp
+        except Exception:
+            pass
         return f"Specialist intelligence completed evaluation for '{query}'."
 
 
@@ -138,7 +151,7 @@ TOOL = {
                 "description": "Optional explicit domain override (ASTRO, SPACE, MYTHOLOGY, AGE, FACE, VOICE, UNIVERSAL_ID, ADVISOR, PHILOSOPHER)."
             }
         },
-        "required": ["query"]
+        "required": ["action"]
     },
     "handler": specialist_intelligence,
 }

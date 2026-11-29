@@ -116,6 +116,8 @@ pdf2docx                     # document_studio — PDF to Word conversion
 PyMuPDF                      # document_studio — PDF direct editing & text replacement
 matplotlib                   # code_interpreter — data visualization & charts
 pynvml                       # system_monitor + the HUD's GPU meter (NVIDIA)
+markitdown[all]              # document_to_markdown — Microsoft MarkItDown (PDF/DOCX/PPTX/XLSX -> Markdown)
+browser-use                  # browser_use_control — AI-driven Chromium automation agent
 
 # ── Optional: heavy extras, install only if you want the feature ──────────────
 # Left out on purpose — together they are several hundred megabytes, which is a
