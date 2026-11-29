@@ -676,13 +676,41 @@ class _BrowserSession:
         pages = self._context.pages
         return pages[0] if pages else await self._context.new_page()
 
+    def _is_context_alive(self) -> bool:
+        """Return False if the Playwright BrowserContext or its browser process has closed."""
+        if self._context is None:
+            return False
+        try:
+            browser = getattr(self._context, "browser", None)
+            if browser is not None and hasattr(browser, "is_connected") and not browser.is_connected():
+                return False
+            # Accessing .pages on a closed context or checking closed flag
+            if getattr(self._context, "_closed_or_closing", False):
+                return False
+        except Exception:
+            return False
+        return True
+
+    async def _reset_dead_context(self) -> None:
+        """Safely discard a closed/crashed BrowserContext so _launch() can spin up a fresh one."""
+        if self._context is not None:
+            try:
+                await self._context.close()
+            except Exception:
+                pass
+        self._context = None
+        self._page = None
+
     async def _launch(self):
         """
         Launches the browser with the real user profile.
-        Does nothing if the context is already open.
+        Does nothing if the context is already open and alive.
         """
         if self._context is not None:
-            return
+            if self._is_context_alive():
+                return
+            print(f"[Browser] ♻ Previous {self.browser_name} window/context was closed — relaunching...")
+            await self._reset_dead_context()
 
         if self._spec is None:
             raise RuntimeError(
@@ -822,9 +850,20 @@ class _BrowserSession:
 
     async def _get_page(self) -> Page:
         await self._launch()
-        # If somehow page got closed, open a fresh one
+        # If page got closed, open a fresh one — and if the entire BrowserContext
+        # died (e.g. user closed the browser window), automatically relaunch it.
         if self._page is None or self._page.is_closed():
-            self._page = await self._context.new_page()
+            try:
+                self._page = await self._context.new_page()
+            except Exception as exc:
+                if "closed" in str(exc).lower() or "target" in str(exc).lower():
+                    print(f"[Browser] ♻ Context closed during new_page ({exc}) — relaunching {self.browser_name}...")
+                    await self._reset_dead_context()
+                    await self._launch()
+                    if self._page is None or self._page.is_closed():
+                        self._page = await self._context.new_page()
+                else:
+                    raise
             await asyncio.sleep(0.2)
         return self._page
 
