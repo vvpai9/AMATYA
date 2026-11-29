@@ -601,19 +601,20 @@ class TaskOrchestrator:
             return self._graph_cancel_tokens.setdefault(graph_id, threading.Event())
 
     def cancel_graph(self, graph_id: str, reason: str = "Cancelled by user.") -> dict[str, Any]:
-        """Cancel a task graph, trigger its cancellation token, and terminate child processes."""
+        """Cancel a task graph, terminate child processes, and then signal its cancellation token."""
         with _LOCK:
             graph = self.get_graph(graph_id)
             if not graph:
                 return {"ok": False, "error": f"Graph '{graph_id}' not found."}
-            self._graph_cancel_tokens.setdefault(graph_id, threading.Event()).set()
             graph.status = TaskStatus.CANCELLED
             for node in graph.nodes.values():
                 if node.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
                     node.mark_cancelled(reason)
             self.checkpoint()
             self._notify("graph_cancelled", {"graph_id": graph_id, "reason": reason})
+            tok = self._graph_cancel_tokens.setdefault(graph_id, threading.Event())
         killed = self._terminate_child_processes(graph_id)
+        tok.set()
         return {"ok": True, "message": f"Graph '{graph_id}' cancelled.", "terminated_processes": killed}
 
     def run_autonomous_objective(
