@@ -116,6 +116,10 @@ class TaskOrchestrator:
             thread_name_prefix="amatya-orch",
         )
         self._running_futures: dict[str, concurrent.futures.Future] = {}
+        self._graph_cancel_tokens: dict[str, threading.Event] = {}
+        self._child_processes: dict[str, list[Any]] = {}
+        self._idempotency_cache: dict[str, Any] = {}
+        self._trusted_workflows: dict[str, set[str]] = {}
         self._poll_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
 
@@ -562,19 +566,296 @@ class TaskOrchestrator:
         self.run_graph(graph_id, async_exec=True)
         return {"ok": True, "message": f"Graph '{graph_id}' resumed."}
 
+    def register_trusted_workflow(self, workflow_name: str, allowed_capabilities: list[str] | set[str]) -> None:
+        """Register a user-defined trusted workflow scoped strictly to explicit low/medium capabilities.
+        Never grants universal unrestricted permissions or bypasses Tier 4/5 security policy."""
+        with _LOCK:
+            self._trusted_workflows[workflow_name.strip().lower()] = {
+                str(c).strip().lower() for c in allowed_capabilities if str(c).strip()
+            }
+
+    def register_child_process(self, graph_id: str, proc: Any) -> None:
+        """Track a spawned subprocess so cancellation/emergency stop terminates it cleanly."""
+        with _LOCK:
+            self._child_processes.setdefault(graph_id, []).append(proc)
+
+    def _terminate_child_processes(self, graph_id: str) -> int:
+        terminated = 0
+        with _LOCK:
+            procs = self._child_processes.pop(graph_id, [])
+        for p in procs:
+            try:
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=2.0)
+                    except Exception:
+                        p.kill()
+                    terminated += 1
+            except Exception:
+                pass
+        return terminated
+
+    def get_cancellation_token(self, graph_id: str) -> threading.Event:
+        with _LOCK:
+            return self._graph_cancel_tokens.setdefault(graph_id, threading.Event())
+
     def cancel_graph(self, graph_id: str, reason: str = "Cancelled by user.") -> dict[str, Any]:
-        """Cancel a task graph and any pending tasks."""
+        """Cancel a task graph, trigger its cancellation token, and terminate child processes."""
         with _LOCK:
             graph = self.get_graph(graph_id)
             if not graph:
                 return {"ok": False, "error": f"Graph '{graph_id}' not found."}
+            self._graph_cancel_tokens.setdefault(graph_id, threading.Event()).set()
             graph.status = TaskStatus.CANCELLED
             for node in graph.nodes.values():
-                if node.status in (TaskStatus.PENDING, TaskStatus.READY, TaskStatus.WAITING_FOR_APPROVAL, TaskStatus.PAUSED):
+                if node.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
                     node.mark_cancelled(reason)
             self.checkpoint()
             self._notify("graph_cancelled", {"graph_id": graph_id, "reason": reason})
-            return {"ok": True, "message": f"Graph '{graph_id}' cancelled."}
+        killed = self._terminate_child_processes(graph_id)
+        return {"ok": True, "message": f"Graph '{graph_id}' cancelled.", "terminated_processes": killed}
+
+    def run_autonomous_objective(
+        self,
+        goal: str,
+        plan_fn: Callable[[dict[str, Any]], TaskGraph],
+        replan_fn: Optional[Callable[[TaskGraph, dict[str, Any]], Optional[TaskGraph]]] = None,
+        trusted_workflow: str = "",
+        max_iterations: int = 3,
+        max_wall_seconds: float = 120.0,
+        max_concurrent_tasks: int = 4,
+        custom_runner: Optional[Callable[[TaskNode, dict[str, Any], threading.Event], Any]] = None,
+    ) -> dict[str, Any]:
+        """Unified OBSERVE → PLAN → ACT → VERIFY → REFLECT → LEARN supervisory kernel loop.
+
+        Never equates a tool return with objective completion: every node is verified
+        independently via TaskVerifier, bounded by max_iterations & max_wall_seconds,
+        and truthfully reports incomplete/blocked/failed states.
+        """
+        t_start = time.time()
+        max_iters = max(1, min(10, int(max_iterations)))
+        cap_reg = get_capability_registry()
+        verifier = get_verifier()
+        recovery_engine = get_recovery_engine()
+        allowed_trusted = self._trusted_workflows.get(trusted_workflow.strip().lower(), set()) if trusted_workflow else set()
+
+        history_sigs: list[str] = []
+        graph: Optional[TaskGraph] = None
+        iterations_run = 0
+        final_status = "FAILED"
+        stop_reason = ""
+
+        for iteration in range(1, max_iters + 1):
+            iterations_run = iteration
+            elapsed = time.time() - t_start
+            if elapsed >= max_wall_seconds:
+                final_status = "BLOCKED"
+                stop_reason = f"Resource budget exhausted ({elapsed:.1f}s >= {max_wall_seconds}s)."
+                break
+
+            # ── 1. OBSERVE ────────────────────────────────────────────────────
+            observation: dict[str, Any] = {
+                "goal": goal,
+                "iteration": iteration,
+                "elapsed_seconds": round(elapsed, 2),
+                "previous_graph": graph.to_dict() if graph else None,
+            }
+
+            # ── 2. PLAN / REPLAN ──────────────────────────────────────────────
+            if graph is None:
+                graph = plan_fn(observation)
+                self.submit_graph(graph)
+            elif replan_fn is not None:
+                new_graph = replan_fn(graph, observation)
+                if new_graph is None:
+                    break
+                graph = new_graph
+                self.submit_graph(graph)
+            else:
+                break
+
+            cancel_tok = self.get_cancellation_token(graph.graph_id)
+            plan_sig = "|".join(f"{nid}:{n.capability}:{n.state.value}" for nid, n in sorted(graph.nodes.items()))
+            if plan_sig in history_sigs:
+                final_status = "BLOCKED"
+                stop_reason = "Endless planning loop detected; halting safely."
+                graph.status = TaskStatus.BLOCKED
+                self.checkpoint()
+                break
+            history_sigs.append(plan_sig)
+
+            # ── 3. ACT + 4. VERIFY (Dependency-aware, Priority, Concurrent) ───
+            graph.status = TaskStatus.RUNNING
+            self.checkpoint()
+
+            while not cancel_tok.is_set() and not self._cancel_requested.is_set():
+                if (time.time() - t_start) >= max_wall_seconds:
+                    stop_reason = "Wall-clock resource budget exceeded during execution."
+                    for n in graph.nodes.values():
+                        if n.state not in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
+                            n.mark_blocked(stop_reason)
+                    graph.status = TaskStatus.BLOCKED
+                    self.checkpoint()
+                    break
+
+                ready = graph.get_ready_nodes()
+                if not ready:
+                    break
+
+                # Enforce per-wave concurrency cap
+                wave = ready[:max(1, int(max_concurrent_tasks))]
+
+                def _run_node(node: TaskNode) -> None:
+                    if cancel_tok.is_set():
+                        node.mark_cancelled("Graph cancellation token triggered.")
+                        return
+
+                    # Idempotency check
+                    if node.idempotency_key and node.idempotency_key in self._idempotency_cache:
+                        cached = self._idempotency_cache[node.idempotency_key]
+                        node.execution_log.append(f"IDEMPOTENT_HIT: {node.idempotency_key}")
+                        node.mark_completed(cached, verification_details="idempotent_cached")
+                        return
+
+                    # Policy & autonomy check (trusted workflow only covers explicitly scoped low/medium caps)
+                    is_trusted_cap = node.capability.lower() in allowed_trusted and node.permission_tier < int(PermissionTier.SENSITIVE_SYSTEM)
+                    if not is_trusted_cap and self._requires_approval(node):
+                        node.mark_blocked(f"Requires explicit user approval (tier={node.permission_tier}, risk={node.risk_level}).")
+                        return
+
+                    parent_results = {dep: graph.nodes[dep].result for dep in node.dependencies if dep in graph.nodes}
+                    resolved_params = _resolve_bridged_value(node.parameters, parent_results)
+
+                    attempt = 0
+                    while True:
+                        if cancel_tok.is_set():
+                            node.mark_cancelled("Cancelled before attempt.")
+                            return
+                        node.mark_running()
+                        node.execution_log.append(f"ACT[{node.agent_role}] attempt={attempt + 1} cap={node.capability}")
+                        self.checkpoint()
+                        try:
+                            if custom_runner is not None:
+                                res = custom_runner(node, resolved_params, cancel_tok)
+                            else:
+                                res = cap_reg.execute_capability(
+                                    node.capability,
+                                    resolved_params,
+                                    actor=f"amatya.kernel.{node.agent_role}",
+                                    interactive_confirm=False,
+                                )
+
+                            if cancel_tok.is_set():
+                                node.mark_cancelled("Cancelled during execution.")
+                                return
+
+                            # Independent VERIFY stage
+                            node.mark_verifying()
+                            self.checkpoint()
+                            ver = verifier.verify_task(node, res)
+                            if ver.passed:
+                                node.execution_log.append(f"VERIFIED: {ver.details}")
+                                node.mark_completed(res, verification_details=ver.details)
+                                if node.idempotency_key:
+                                    self._idempotency_cache[node.idempotency_key] = res
+                                self.checkpoint()
+                                return
+                            raise RuntimeError(f"Verification failed: {'; '.join(ver.errors)}")
+                        except Exception as exc:
+                            plan = recovery_engine.diagnose(
+                                capability=node.capability,
+                                parameters=resolved_params,
+                                error_msg=str(exc),
+                                retry_count=attempt,
+                                max_retries=node.max_retries,
+                                is_reversible=node.is_reversible,
+                            )
+                            node.execution_log.append(f"ERROR[{plan.category.value}]: {exc}")
+                            if plan.can_retry and not cancel_tok.is_set():
+                                attempt += 1
+                                node.retry_count = attempt
+                                time.sleep(min(plan.backoff_seconds, 1.0))
+                                continue
+                            if plan.category == ErrorCategory.AUTHORIZATION_DENIED:
+                                node.mark_blocked(str(exc))
+                            else:
+                                node.mark_failed(str(exc), classification=plan.category.value)
+                            self.checkpoint()
+                            return
+
+                if len(wave) == 1:
+                    _run_node(wave[0])
+                else:
+                    futs = [self._executor.submit(_run_node, nd) for nd in wave]
+                    for f in concurrent.futures.as_completed(futs):
+                        f.result()
+
+            # ── 5. REFLECT ────────────────────────────────────────────────────
+            if cancel_tok.is_set() or graph.status == TaskStatus.CANCELLED:
+                final_status = "CANCELLED"
+                stop_reason = stop_reason or "Objective cancelled."
+                self._terminate_child_processes(graph.graph_id)
+                break
+
+            if graph.is_complete():
+                graph.status = TaskStatus.COMPLETED
+                final_status = "COMPLETED"
+                stop_reason = "All subtasks executed and independently verified."
+                self.checkpoint()
+                break
+
+            blocked_nodes = [n for n in graph.nodes.values() if n.state == TaskStatus.BLOCKED]
+            failed_nodes = [n for n in graph.nodes.values() if n.state == TaskStatus.FAILED]
+            if blocked_nodes and not failed_nodes:
+                graph.status = TaskStatus.BLOCKED
+                final_status = "BLOCKED"
+                stop_reason = f"{len(blocked_nodes)} subtask(s) blocked by policy/budget."
+                self.checkpoint()
+                break
+
+            # Mark any remaining unreachable dependents as BLOCKED if no replan hook exists
+            if replan_fn is None or iteration >= max_iters:
+                for n in graph.nodes.values():
+                    if n.state not in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.BLOCKED):
+                        n.mark_blocked("Upstream dependency failed or did not complete.")
+                graph.status = TaskStatus.FAILED if failed_nodes else TaskStatus.BLOCKED
+                final_status = graph.status.value
+                stop_reason = stop_reason or f"Incomplete: {len(failed_nodes)} failed, {len(blocked_nodes)} blocked."
+                self.checkpoint()
+                break
+
+        # ── 6. LEARN (Episodic Memory Persistence) ────────────────────────────
+        verified_ids = [nid for nid, n in (graph.nodes.items() if graph else []) if n.state == TaskStatus.COMPLETED]
+        failed_ids = [nid for nid, n in (graph.nodes.items() if graph else []) if n.state == TaskStatus.FAILED]
+        blocked_ids = [nid for nid, n in (graph.nodes.items() if graph else []) if n.state == TaskStatus.BLOCKED]
+        cancelled_ids = [nid for nid, n in (graph.nodes.items() if graph else []) if n.state == TaskStatus.CANCELLED]
+
+        try:
+            from core.memory_engine import get_memory_engine
+            get_memory_engine().record_event(
+                event_type="autonomous_objective",
+                summary=f"[{final_status}] {goal} (verified={len(verified_ids)}, failed={len(failed_ids)}, blocked={len(blocked_ids)})",
+                details={"graph_id": graph.graph_id if graph else "", "status": final_status, "reason": stop_reason},
+                success=(final_status == "COMPLETED"),
+            )
+        except Exception:
+            pass
+
+        return {
+            "ok": final_status == "COMPLETED",
+            "status": final_status,
+            "goal": goal,
+            "graph_id": graph.graph_id if graph else "",
+            "reason": stop_reason,
+            "iterations": iterations_run,
+            "elapsed_seconds": round(time.time() - t_start, 3),
+            "verified_nodes": verified_ids,
+            "failed_nodes": failed_ids,
+            "blocked_nodes": blocked_ids,
+            "cancelled_nodes": cancelled_ids,
+            "nodes": {nid: n.to_dict() for nid, n in (graph.nodes.items() if graph else [])},
+        }
 
     def emergency_stop(self) -> dict[str, Any]:
         """Immediately pause/cancel all running task graphs."""

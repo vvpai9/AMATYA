@@ -3231,6 +3231,11 @@ class AmatyaLive:
             await asyncio.sleep(delay)
 
 def main():
+    try:
+        from core.crash_guard import get_crash_guard
+        get_crash_guard().install_global_hooks()
+    except Exception:
+        pass
     ui = AmatyaUI("face.png")
 
     def runner():

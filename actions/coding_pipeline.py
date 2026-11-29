@@ -7,61 +7,92 @@ and terminal command automation with output parsing.
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-def run_cmd(cmd: str, cwd: Optional[str] = None, timeout: int = 60) -> dict:
-    """Run shell command and return stdout, stderr, and exit code."""
+_SHELL_META_RE = re.compile(r"[;&|`$><\n\r]")
+_BLOCKED_BINARIES = frozenset({
+    "rm", "rmdir", "mkfs", "dd", "shutdown", "reboot", "sudo", "su",
+    "bash", "sh", "zsh", "cmd", "cmd.exe", "powershell", "pwsh",
+})
+
+
+def run_cmd(cmd: str | list[str], cwd: Optional[str] = None, timeout: int = 60) -> dict:
+    """Run command safely with shell=False and return stdout, stderr, and exit code."""
     try:
+        if isinstance(cmd, list):
+            argv = [str(x) for x in cmd]
+        else:
+            raw = str(cmd or "").strip()
+            if not raw:
+                return {"stdout": "", "stderr": "Empty command.", "returncode": -1}
+            if _SHELL_META_RE.search(raw):
+                return {
+                    "stdout": "",
+                    "stderr": "Permission Denied: shell metacharacters/chaining are not permitted.",
+                    "returncode": -1,
+                }
+            argv = shlex.split(raw)
+        if not argv:
+            return {"stdout": "", "stderr": "Empty command.", "returncode": -1}
+        if Path(argv[0]).name.lower() in _BLOCKED_BINARIES:
+            return {
+                "stdout": "",
+                "stderr": f"Permission Denied: executable '{argv[0]}' is restricted.",
+                "returncode": -1,
+            }
         res = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
+            shell=False,
             cwd=cwd or os.getcwd(),
             capture_output=True,
             text=True,
-            timeout=timeout
+            timeout=timeout,
         )
         return {
             "stdout": res.stdout.strip(),
             "stderr": res.stderr.strip(),
-            "returncode": res.returncode
+            "returncode": res.returncode,
         }
     except subprocess.TimeoutExpired:
         return {"stdout": "", "stderr": f"Command timed out after {timeout} seconds", "returncode": -1}
     except Exception as e:
         return {"stdout": "", "stderr": str(e), "returncode": -1}
 
+
 def handle_git(action: str, message: str = "", branch: str = "", remote: str = "origin") -> str:
-    """Run git version control operations."""
+    """Run git version control operations safely using argv lists (immune to shell injection)."""
     if action == "status":
-        res = run_cmd("git status")
+        res = run_cmd(["git", "status"])
         return res["stdout"] or res["stderr"]
     elif action == "diff":
-        res = run_cmd("git diff --stat")
+        res = run_cmd(["git", "diff", "--stat"])
         return res["stdout"] or "No diff detected."
     elif action == "commit":
         if not message:
-            message = "Update from JARVIS Coding Pipeline"
-        run_cmd("git add -A")
-        res = run_cmd(f'git commit -m "{message}"')
+            message = "Update from AMATYA Coding Pipeline"
+        run_cmd(["git", "add", "-A"])
+        res = run_cmd(["git", "commit", "-m", message])
         return res["stdout"] or res["stderr"]
     elif action == "log":
-        res = run_cmd("git log --oneline -n 10")
+        res = run_cmd(["git", "log", "--oneline", "-n", "10"])
         return res["stdout"] or res["stderr"]
     elif action == "branch":
         if branch:
-            res = run_cmd(f"git checkout -b {branch}")
+            res = run_cmd(["git", "checkout", "-b", branch])
             return res["stdout"] or res["stderr"]
-        res = run_cmd("git branch -a")
+        res = run_cmd(["git", "branch", "-a"])
         return res["stdout"] or res["stderr"]
     elif action == "push":
-        res = run_cmd(f"git push {remote} {branch or 'HEAD'}")
+        res = run_cmd(["git", "push", remote, branch or "HEAD"])
         return res["stdout"] or res["stderr"]
     elif action == "pull":
-        res = run_cmd(f"git pull {remote} {branch or 'HEAD'}")
+        res = run_cmd(["git", "pull", remote, branch or "HEAD"])
         return res["stdout"] or res["stderr"]
     return f"Unknown git action: {action}"
 

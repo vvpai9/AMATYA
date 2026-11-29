@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 
 SAMPLE_RATE = 48000
+_AUDIO_LOCK = threading.Lock()
 
 
 def _synthesize_boot_chime(sample_rate: int = SAMPLE_RATE) -> np.ndarray:
@@ -114,28 +115,31 @@ def play_audio_data(pcm_data: np.ndarray, sample_rate: int = SAMPLE_RATE, block:
         return False
 
     def _worker():
-        try:
-            import sounddevice as sd
-            import core.audio_devices as ad
-            from memory.config_manager import get_output_device
-
-            dev_name = get_output_device()
-            dev_idx = ad.resolve(dev_name, "output")
-            sd.play(pcm_data, samplerate=sample_rate, device=dev_idx, blocking=True)
+        if os.environ.get("PYTEST_CURRENT_TEST"):
             return
-        except Exception:
-            pass  # Fall through to system audio CLI player
+        with _AUDIO_LOCK:
+            try:
+                import sounddevice as sd
+                import core.audio_devices as ad
+                from memory.config_manager import get_output_device
 
-        try:
-            with io.BytesIO() as bio:
-                with wave.open(bio, "wb") as wf:
-                    wf.setnchannels(1)
-                    wf.setsampwidth(2)
-                    wf.setframerate(sample_rate)
-                    wf.writeframes(pcm_data.tobytes())
-                _play_fallback_cli(bio.getvalue())
-        except Exception:
-            pass
+                dev_name = get_output_device()
+                dev_idx = ad.resolve(dev_name, "output")
+                sd.play(pcm_data, samplerate=sample_rate, device=dev_idx, blocking=True)
+                return
+            except Exception:
+                pass  # Fall through to system audio CLI player
+
+            try:
+                with io.BytesIO() as bio:
+                    with wave.open(bio, "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(sample_rate)
+                        wf.writeframes(pcm_data.tobytes())
+                    _play_fallback_cli(bio.getvalue())
+            except Exception:
+                pass
 
     t = threading.Thread(target=_worker, daemon=True, name="amatya-audio-cue")
     t.start()

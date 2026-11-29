@@ -32,6 +32,9 @@ config/whatsapp_web/
 *credentials*.json
 .env
 .env.*
+plugins/maha_*.py
+conversation_log.txt
+memory/*.lock
 
 # ── Personal data the assistant accumulates about you ─────────────────────────
 memory/long_term.json

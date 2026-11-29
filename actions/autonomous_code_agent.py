@@ -17,16 +17,89 @@ from __future__ import annotations
 import ast
 import os
 import re
+import shlex
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
+from core.paths import get_amatya_generated_dir
+from memory.config_manager import BASE_DIR
+
 MAX_READ_BYTES = 50_000
 
+_SENSITIVE_FILE_PATTERNS = (
+    re.compile(r"(?i)(?:^|[/\\])\.env(?:\..+)?$"),
+    re.compile(r"(?i)api_keys.*\.json$"),
+    re.compile(r"(?i)\.storage_key$"),
+    re.compile(r"(?i)(?:token|client_secret|credentials).*\.json$"),
+    re.compile(r"(?i)\.(?:pem|key|crt|pfx|p12)$"),
+    re.compile(r"(?i)memory[/\\]long_term\.json$"),
+    re.compile(r"(?i)(?:^|[/\\])\.(?:ssh|aws|gnupg)(?:[/\\]|$)"),
+)
 
-def _safe_path(raw_path: str) -> Path:
+_PROTECTED_CORE_FILES = frozenset({
+    "core/security.py",
+    "core/confirm.py",
+    "core/plugin_loader.py",
+    "core/action_loader.py",
+})
+
+_BLOCKED_BINARIES = frozenset({
+    "rm", "rmdir", "mkfs", "dd", "fdisk", "parted", "shutdown", "reboot",
+    "halt", "poweroff", "sudo", "su", "doas", "chmod", "chown", "chattr",
+    "curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "bash", "sh",
+    "zsh", "fish", "dash", "cmd", "cmd.exe", "powershell", "pwsh",
+})
+
+_SHELL_META_RE = re.compile(r"[;&|`$><\n\r]")
+
+
+def _allowed_roots() -> tuple[Path, ...]:
+    return (
+        BASE_DIR.resolve(),
+        get_amatya_generated_dir().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    )
+
+
+def _safe_path(raw_path: str, *, allow_write: bool = False) -> Path:
+    """Resolve path and enforce strict workspace sandbox, secret-file, and core-protection rules."""
     p = Path(raw_path).expanduser().resolve()
+    roots = _allowed_roots()
+    if not any(p == r or p.is_relative_to(r) for r in roots):
+        raise PermissionError(
+            f"Access denied: '{p}' is outside allowed workspaces ({', '.join(str(r) for r in roots)})."
+        )
+    p_str = str(p)
+    for pat in _SENSITIVE_FILE_PATTERNS:
+        if pat.search(p_str):
+            raise PermissionError(f"Access denied: '{p.name}' is a protected secret/credential file.")
+    if allow_write and p.is_relative_to(BASE_DIR.resolve()):
+        rel = p.relative_to(BASE_DIR.resolve()).as_posix()
+        if rel in _PROTECTED_CORE_FILES:
+            raise PermissionError(
+                f"Access denied: autonomous self-modification of security-critical module '{rel}' is blocked."
+            )
     return p
+
+
+def _parse_safe_command(command: str) -> list[str]:
+    """Validate and tokenize a command for shell=False execution without injection."""
+    cmd = (command or "").strip()
+    if not cmd:
+        raise ValueError("Command string is empty.")
+    if _SHELL_META_RE.search(cmd):
+        raise PermissionError(
+            "Command blocked: shell metacharacters/chaining (;, &, |, `, $, >, <) are not permitted."
+        )
+    argv = shlex.split(cmd)
+    if not argv:
+        raise ValueError("Command string could not be parsed.")
+    exe = Path(argv[0]).name.lower()
+    if exe in _BLOCKED_BINARIES:
+        raise PermissionError(f"Command blocked: executable '{exe}' is restricted by security policy.")
+    return argv
 
 
 def autonomous_code_agent(parameters: dict, player=None) -> str:
@@ -52,7 +125,10 @@ def autonomous_code_agent(parameters: dict, player=None) -> str:
     command = parameters.get("command") or ""
 
     try:
-        p = _safe_path(raw_path)
+        is_write_op = action in ("edit", "write", "create_project", "scaffold")
+        p = _safe_path(raw_path, allow_write=is_write_op)
+    except PermissionError as pe:
+        return f"Permission Denied: {pe}"
     except Exception as e:
         return f"Invalid path provided: {e}"
 
@@ -153,16 +229,18 @@ def autonomous_code_agent(parameters: dict, player=None) -> str:
     elif action == "command":
         if not command:
             return "Error: Command action requires a 'command' string."
-        # Safe execution in project or specified directory
         cwd = p if p.is_dir() else p.parent
         try:
-            r = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, timeout=60)
+            argv = _parse_safe_command(command)
+            r = subprocess.run(argv, shell=False, cwd=cwd, capture_output=True, text=True, timeout=60)
             out = (r.stdout + "\n" + r.stderr).strip()
             if len(out) > 2000:
                 out = out[:2000] + "\n...[output truncated]"
             if player and hasattr(player, "show_content"):
                 player.show_content(f"Terminal Output: {command[:30]}", f"Exit Code: {r.returncode}\n```\n{out}\n```")
             return f"Command executed with exit code {r.returncode}. Output: {out[:200]}"
+        except PermissionError as pe:
+            return f"Permission Denied: {pe}"
         except subprocess.TimeoutExpired:
             return "Command timed out after 60 seconds."
         except Exception as e:
@@ -180,8 +258,11 @@ def autonomous_code_agent(parameters: dict, player=None) -> str:
 
             # If user or model provided custom files dictionary
             if isinstance(files, dict) and files:
+                proj_resolved = project_dir.resolve()
                 for rel_path, file_content in files.items():
-                    fpath = project_dir / rel_path
+                    fpath = (proj_resolved / rel_path).resolve()
+                    if not fpath.is_relative_to(proj_resolved):
+                        return f"Permission Denied: Path traversal blocked in scaffold file '{rel_path}'."
                     fpath.parent.mkdir(parents=True, exist_ok=True)
                     fpath.write_text(str(file_content), encoding="utf-8")
                     created_files.append(rel_path)

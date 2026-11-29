@@ -245,16 +245,21 @@ def brightness_up():
             capture_output=True)
     elif _OS == "Linux":
         if subprocess.run(["which", "brightnessctl"],
-                capture_output=True).returncode == 0:
-            subprocess.run(["brightnessctl", "set", "+10%"], capture_output=True)
+                capture_output=True, timeout=5).returncode == 0:
+            subprocess.run(["brightnessctl", "set", "+10%"], capture_output=True, timeout=5)
         else:
-            subprocess.run(
-                'xrandr --output $(xrandr | grep " connected" | head -1 | cut -d " " -f1)'
-                ' --brightness $(python3 -c "import subprocess; '
-                'b=float(subprocess.check_output([\"xrandr\",\"--verbose\"]).decode()'
-                '.split(\"Brightness:\")[1].split()[0]); print(min(1.0,b+0.1))")',
-                shell=True, capture_output=True
-            )
+            try:
+                xr = subprocess.run(["xrandr"], capture_output=True, text=True, timeout=5)
+                out_name = next((ln.split()[0] for ln in xr.stdout.splitlines() if " connected" in ln), "")
+                xv = subprocess.run(["xrandr", "--verbose"], capture_output=True, text=True, timeout=5)
+                if out_name and "Brightness:" in xv.stdout:
+                    cur_b = float(xv.stdout.split("Brightness:")[1].split()[0])
+                    subprocess.run(
+                        ["xrandr", "--output", out_name, "--brightness", str(min(1.0, round(cur_b + 0.1, 2)))],
+                        capture_output=True, timeout=5,
+                    )
+            except Exception:
+                pass
     else:
         try:
             subprocess.run(
@@ -274,16 +279,21 @@ def brightness_down():
             capture_output=True)
     elif _OS == "Linux":
         if subprocess.run(["which", "brightnessctl"],
-                capture_output=True).returncode == 0:
-            subprocess.run(["brightnessctl", "set", "10%-"], capture_output=True)
+                capture_output=True, timeout=5).returncode == 0:
+            subprocess.run(["brightnessctl", "set", "10%-"], capture_output=True, timeout=5)
         else:
-            subprocess.run(
-                'xrandr --output $(xrandr | grep " connected" | head -1 | cut -d " " -f1)'
-                ' --brightness $(python3 -c "import subprocess; '
-                'b=float(subprocess.check_output([\"xrandr\",\"--verbose\"]).decode()'
-                '.split(\"Brightness:\")[1].split()[0]); print(max(0.1,b-0.1))")',
-                shell=True, capture_output=True
-            )
+            try:
+                xr = subprocess.run(["xrandr"], capture_output=True, text=True, timeout=5)
+                out_name = next((ln.split()[0] for ln in xr.stdout.splitlines() if " connected" in ln), "")
+                xv = subprocess.run(["xrandr", "--verbose"], capture_output=True, text=True, timeout=5)
+                if out_name and "Brightness:" in xv.stdout:
+                    cur_b = float(xv.stdout.split("Brightness:")[1].split()[0])
+                    subprocess.run(
+                        ["xrandr", "--output", out_name, "--brightness", str(max(0.1, round(cur_b - 0.1, 2)))],
+                        capture_output=True, timeout=5,
+                    )
+            except Exception:
+                pass
     else:
         try:
             subprocess.run(

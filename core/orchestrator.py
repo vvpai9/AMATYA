@@ -442,45 +442,92 @@ class CentralOrchestrator:
                 raise LoopDetectedError(task.result_summary)
             task.state_history.append(state_sig)
 
-            try:
-                res_obj: Any = None
-                if action_runner and tool_name != "reasoning":
-                    res_obj = action_runner(tool_name, params)
-                    res_str = str(res_obj)
-                elif tool_name == "reasoning":
-                    res_str = get_router().generate("reasoning", params.get("prompt", task.resolved_goal))
-                    res_obj = {"result": res_str}
-                else:
-                    # Direct action module dispatch with security gateway enforcement
-                    from core.security import authorize_tool_execution
-                    auth = authorize_tool_execution(tool_name, params, actor="orchestrator")
-                    if not auth["allowed"]:
-                        raise PermissionError(f"Security gateway blocked '{tool_name}': {auth.get('reason')}")
-                    mod = __import__(f"actions.{tool_name}", fromlist=["execute"])
-                    res_obj = mod.execute(params)
-                    res_str = str(res_obj)
+            # ── Execute Step with Verification & Failure Recovery ─────────────
+            max_retries = int(step.get("max_retries", 2))
+            is_reversible = bool(step.get("reversible", True))
+            attempt = 0
 
-                step["status"] = "completed"
-                step["result"] = res_str[:500]
-                task.step_results.append(res_obj)
-                summaries.append(f"Step {idx + 1} ({tool_name}): {res_str[:200]}")
-                self.context.record_tool_call(tool_name, params)
-                self._save_active_tasks()
+            while True:
+                try:
+                    res_obj: Any = None
+                    if action_runner and tool_name != "reasoning":
+                        res_obj = action_runner(tool_name, params)
+                        res_str = str(res_obj)
+                    elif tool_name == "reasoning":
+                        res_str = get_router().generate("reasoning", params.get("prompt", task.resolved_goal))
+                        res_obj = {"result": res_str}
+                    else:
+                        # Direct action module dispatch with security gateway enforcement
+                        from core.security import authorize_tool_execution
+                        from core.action_loader import _call_handler
+                        auth = authorize_tool_execution(tool_name, params, actor="orchestrator")
+                        if not auth["allowed"]:
+                            raise PermissionError(f"Permission Denied: Security gateway blocked '{tool_name}': {auth.get('reason')}")
+                        mod = __import__(f"actions.{tool_name}", fromlist=["TOOL", "run", "execute", tool_name])
+                        tool_spec = getattr(mod, "TOOL", None)
+                        handler = (
+                            (tool_spec.get("handler") if isinstance(tool_spec, dict) else None)
+                            or getattr(mod, "run", None)
+                            or getattr(mod, "execute", None)
+                            or getattr(mod, tool_name, None)
+                        )
+                        if not callable(handler):
+                            raise RuntimeError(f"Action module 'actions.{tool_name}' has no callable handler.")
+                        res_obj = _call_handler(handler, params, {})
+                        res_str = str(res_obj)
 
-                if on_status_update:
-                    on_status_update(task, f"Task '{task.goal}' finished step {idx + 1}/{len(task.steps)}.")
-                if speak:
-                    speak(f"Sir, {task.goal}: step {idx + 1} completed.")
-            except Exception as exc:
-                step["status"] = "failed"
-                step["error"] = str(exc)
-                task.status = "failed"
-                task.result_summary = f"Step {idx + 1} ({tool_name}) failed: {exc}"
-                self.context.update_entity(last_task=task.to_dict())
-                self._save_active_tasks()
-                if on_status_update:
-                    on_status_update(task, f"Task '{task.goal}' failed at step {idx + 1}: {exc}")
-                return task
+                    # Independent outcome verification (reject silent failure payloads)
+                    if isinstance(res_obj, dict) and res_obj.get("ok") is False:
+                        raise RuntimeError(str(res_obj.get("error") or res_obj.get("message") or "Step returned ok=False"))
+                    res_low = res_str.strip().lower()
+                    if res_low.startswith("permission denied:") or res_low.startswith("security gateway denied"):
+                        raise PermissionError(res_str.strip())
+
+                    step["status"] = "completed"
+                    step["result"] = res_str[:500]
+                    step["verified"] = True
+                    task.step_results.append(res_obj)
+                    summaries.append(f"Step {idx + 1} ({tool_name}): {res_str[:200]}")
+                    self.context.record_tool_call(tool_name, params)
+                    self._save_active_tasks()
+
+                    if on_status_update:
+                        on_status_update(task, f"Task '{task.goal}' finished step {idx + 1}/{len(task.steps)}.")
+                    if speak:
+                        speak(f"Sir, {task.goal}: step {idx + 1} completed.")
+                    break
+                except Exception as exc:
+                    from core.failure_recovery import diagnose_failure
+                    plan = diagnose_failure(
+                        capability=tool_name,
+                        parameters=params,
+                        error_msg=str(exc),
+                        retry_count=attempt,
+                        max_retries=max_retries,
+                        is_reversible=is_reversible,
+                    )
+                    step["recovery_diagnosis"] = {
+                        "category": plan.category.value,
+                        "strategy": plan.recommended_strategy,
+                        "attempts": attempt + 1,
+                    }
+                    if plan.can_retry:
+                        attempt += 1
+                        task.retry_counts[str(idx)] = attempt
+                        if plan.backoff_seconds > 0:
+                            time.sleep(min(plan.backoff_seconds, 2.0))
+                        continue
+
+                    step["status"] = "failed"
+                    step["error"] = str(exc)
+                    step["verified"] = False
+                    task.status = "failed"
+                    task.result_summary = f"Step {idx + 1} ({tool_name}) failed [{plan.category.value}]: {exc}"
+                    self.context.update_entity(last_task=task.to_dict())
+                    self._save_active_tasks()
+                    if on_status_update:
+                        on_status_update(task, f"Task '{task.goal}' failed at step {idx + 1}: {exc}")
+                    return task
 
         task.status = "completed"
         task.current_step_index = len(task.steps)
@@ -488,6 +535,18 @@ class CentralOrchestrator:
         task.updated_at = time.time()
         self.context.update_entity(last_task=task.to_dict())
         self._save_active_tasks()
+
+        # Persist episodic learning record into multi-tier MemoryEngine
+        try:
+            from core.memory_engine import get_memory_engine
+            get_memory_engine().record_event(
+                event_type="task_completed",
+                summary=f"Completed task '{task.goal}' ({len(task.steps)} steps)",
+                details={"task_id": task.task_id, "domain": task.domain, "summary": task.result_summary[:300]},
+                success=True,
+            )
+        except Exception:
+            pass
 
         if on_status_update:
             on_status_update(task, f"Task '{task.goal}' completed successfully.")
@@ -502,6 +561,15 @@ class CentralOrchestrator:
             pass
 
         return task
+
+    def get_kernel(self):
+        """Return the unified TaskOrchestrator supervisory kernel."""
+        from core.task_orchestrator import get_task_orchestrator
+        return get_task_orchestrator()
+
+    def run_autonomous_objective(self, *args, **kwargs) -> dict[str, Any]:
+        """Unified supervisory entrypoint delegating DAG/OPAV objectives to TaskOrchestrator."""
+        return self.get_kernel().run_autonomous_objective(*args, **kwargs)
 
     def execute_task_async(
         self,

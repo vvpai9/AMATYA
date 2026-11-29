@@ -55,8 +55,38 @@ def _check_dependencies() -> tuple[list[str], list[str]]:
 
 def self_repair(parameters: dict | None = None, player=None) -> str:
     """
-    Executes deep system audit and automated self-repair.
+    Executes deep system audit, automated self-repair, or isolated file repair via SelfRepairEngine.
     """
+    params = parameters or {}
+    action = str(params.get("action") or "audit").strip().lower()
+
+    if action == "repair_file":
+        target_file = str(params.get("target_file") or params.get("target") or "").strip()
+        focused = params.get("focused_tests") or []
+        if isinstance(focused, str):
+            focused = [focused]
+        reg = params.get("regression_tests") or []
+        if isinstance(reg, str):
+            reg = [reg]
+        if not target_file or not focused:
+            return "Isolated file repair requires 'target_file' and 'focused_tests', sir."
+        from core.self_repair_engine import SelfRepairEngine, propose_minimal_fix_via_llm
+        engine = SelfRepairEngine(repo_root=ROOT_DIR)
+        propose_fn = params.get("_propose_fix_fn") or propose_minimal_fix_via_llm
+        rep = engine.repair_file(
+            target_file=target_file,
+            focused_tests=focused,
+            propose_fix_fn=propose_fn,
+            regression_tests=reg or None,
+        )
+        if player and hasattr(player, "show_content"):
+            player.show_content(
+                f"Self-Repair [{rep.status}]",
+                f"**File:** `{rep.target_file}`\n**Status:** `{rep.status}`\n**Reason:** {rep.reason}\n\n"
+                + "\n".join(f"- {s}" for s in rep.steps_log),
+            )
+        return f"Self-repair status for {Path(target_file).name}: {rep.status}. {rep.reason}"
+
     start_time = time.time()
     repairs_done = []
     warnings = []
@@ -172,10 +202,26 @@ TOOL = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
+            "action": {
+                "type": "STRING",
+                "description": "'audit' (full system health scan) or 'repair_file' (10-stage isolated file repair with rollback).",
+            },
             "target": {
                 "type": "STRING",
-                "description": "Specific subsystem to repair or 'all' for full system overhaul (default: 'all')",
-            }
+                "description": "Specific subsystem or file path to repair (default: 'all')",
+            },
+            "target_file": {
+                "type": "STRING",
+                "description": "File path to repair when action='repair_file'.",
+            },
+            "focused_tests": {
+                "type": "STRING",
+                "description": "Focused pytest file path reproducing the defect (for action='repair_file').",
+            },
+            "regression_tests": {
+                "type": "STRING",
+                "description": "Optional regression pytest file path (for action='repair_file').",
+            },
         },
     },
     "handler": self_repair,

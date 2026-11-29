@@ -203,6 +203,14 @@ AMATYA operates natively across all major desktop environments by detecting the 
   - **Google Maps & Travel Booking (`actions/google_maps.py`, `core/google_maps_engine.py`, `actions/travel_booking.py`):** Place lookup, routes, distance/ETA, hotels, flights, and trip planning.
   - **Quick Notes, Writing Assistant, Download Manager & Media Search (`actions/quick_notes.py`, `actions/writing_assistant.py`, `actions/download_manager.py`, `actions/media_search.py`, `core/file_tracker.py`):** Voice-captured notes synced to `AMATYA_Generated/AMATYA_Notes.md`, professional writing/polishing, tracked downloads, and unified media search.
   - **Crash Guard & Dynamic Multilingual Detection (`core/crash_guard.py`, `core/language_detector.py`):** Resilient exception recovery and dynamic language detection.
+- **Autonomous Intelligence Kernel (`core/task_graph.py`, `core/task_orchestrator.py`, `core/orchestrator.py`):**
+  - Unified supervisory authority executing a bounded **OBSERVE → PLAN → ACT → VERIFY → REFLECT → LEARN** control loop with 14 explicit task states (`CREATED`, `PLANNED`, `APPROVED`, `QUEUED`, `RUNNING`, `VERIFYING`, `COMPLETED`, `FAILED`, `BLOCKED`, `CANCELLED`, etc.), priority-ordered concurrent DAG scheduling, idempotency controls, per-graph cancellation tokens with child-process termination, restart checkpoint recovery, and scoped trusted workflows.
+- **6-Domain Continuous Memory & Experience Engine (`core/memory_engine.py`):**
+  - Persistent **Working, Episodic, Semantic, Procedural, Project Continuity (`resume_project`), and 10-Entity Engineering Provenance Memory** (`circuit_project`, `spec_revision`, `topology_revision`, `schematic_revision`, `netlist_revision`, `pdk`, `simulator_config`, `simulation_run`, `test_result`, `layout_revision`).
+  - Features epistemic status tracking (`observed_fact`, `user_assertion`, `model_hypothesis`, `experimentally_verified`), non-destructive version history, contradiction & duplicate guards, TF-cosine cross-domain search, POSIX-locked atomic persistence, Fernet encrypted sensitive records, user-controlled forgetting, and timestamped crash-recovery backups.
+- **Independent Verification & 10-Stage Controlled Self-Repair (`core/task_verifier.py`, `core/self_repair_engine.py`, `actions/self_repair.py`):**
+  - 10 independent evidence verifiers (AST/static analysis, pytest execution, SHA-256 file integrity, live `psutil` process state, GUI state, API validation, simulation convergence, numerical constraints, PDF/Office/JSON document integrity, and pre-execution acceptance criteria).
+  - 10-stage isolated self-repair workflow with mandatory rollback snapshots, automatic revert on focused/regression failure, Git worktree isolation, and hard self-modification protection blocking autonomous edits to security, authentication, audit, verification, and approval-gate modules.
 
 ---
 
@@ -398,6 +406,14 @@ PYTHONPATH=. ./AMATYA/bin/pytest tests/test_audit_fixes.py
 
 # Autonomous J.A.R.V.I.S. Protocols, Guardian & Executive Assistant tests
 PYTHONPATH=. ./AMATYA/bin/pytest tests/test_jarvis_capabilities.py
+
+# Assignments 1–4: Forensic Security, Autonomous Kernel, 6-Domain Memory & Self-Repair tests
+PYTHONPATH=. ./AMATYA/bin/pytest \
+  tests/test_master_architecture.py \
+  tests/test_forensic_security_and_integration.py \
+  tests/test_assignment2_kernel.py \
+  tests/test_assignment3_memory.py \
+  tests/test_assignment4_verification_and_repair.py
 ```
 
 ---

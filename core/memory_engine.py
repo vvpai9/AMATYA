@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -38,8 +40,62 @@ WORKING_MEM_PATH = MEMORY_DIR / "working_memory.json"
 EPISODIC_MEM_PATH = MEMORY_DIR / "episodic_memory.json"
 SEMANTIC_MEM_PATH = MEMORY_DIR / "semantic_memory.json"
 PROCEDURAL_MEM_PATH = MEMORY_DIR / "procedural_memory.json"
+PROJECT_MEM_PATH = MEMORY_DIR / "project_memory.json"
+ENGINEERING_MEM_PATH = MEMORY_DIR / "engineering_memory.json"
+SENSITIVE_MEM_PATH = MEMORY_DIR / "sensitive_memory.enc"
+
+EPISTEMIC_STATUSES = frozenset({
+    "observed_fact",
+    "user_assertion",
+    "model_hypothesis",
+    "experimentally_verified",
+})
+
+ENGINEERING_ENTITY_TYPES = frozenset({
+    "circuit_project",
+    "spec_revision",
+    "topology_revision",
+    "schematic_revision",
+    "netlist_revision",
+    "pdk",
+    "simulator_config",
+    "simulation_run",
+    "test_result",
+    "layout_revision",
+})
 
 _LOCK = threading.RLock()
+
+
+def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
+    """Crash-safe atomic write via optional POSIX flock + temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = path.with_suffix(path.suffix + ".lock")
+    fh_lock = None
+    try:
+        if os.name == "posix":
+            import fcntl
+            fh_lock = open(lock_file, "w", encoding="utf-8")
+            fcntl.flock(fh_lock.fileno(), fcntl.LOCK_EX)
+        tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None and os.name == "posix":
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    finally:
+        if fh_lock is not None:
+            try:
+                import fcntl
+                fcntl.flock(fh_lock.fileno(), fcntl.LOCK_UN)
+                fh_lock.close()
+            except Exception:
+                pass
 
 
 @dataclass
@@ -153,6 +209,10 @@ class MemoryEngine:
         self.episodic_path = self.mem_dir / "episodic_memory.json"
         self.semantic_path = self.mem_dir / "semantic_memory.json"
         self.procedural_path = self.mem_dir / "procedural_memory.json"
+        self.project_path = self.mem_dir / "project_memory.json"
+        self.engineering_path = self.mem_dir / "engineering_memory.json"
+        self.sensitive_path = self.mem_dir / "sensitive_memory.enc"
+        self.backups_dir = self.mem_dir / "backups"
 
         self._memory_enabled = True
         self._auto_extraction_enabled = True
@@ -162,64 +222,75 @@ class MemoryEngine:
         self._episodic_memory: list[dict[str, Any]] = []
         self._semantic_memory: dict[str, dict[str, Any]] = {}
         self._procedural_memory: dict[str, dict[str, Any]] = {}
+        self._project_memory: dict[str, dict[str, Any]] = {}
+        self._engineering_memory: dict[str, Any] = {"artifacts": {}, "links": []}
+        self._sensitive_memory: dict[str, dict[str, Any]] = {}
 
         self._load_all()
 
     def _load_all(self) -> None:
         with _LOCK:
-            # 1. Working Memory
-            if self.working_path.exists():
+            def _read_json(path: Path, default: Any) -> Any:
+                if not path.exists():
+                    return default
                 try:
-                    self._working_memory = json.loads(self.working_path.read_text(encoding="utf-8"))
+                    return json.loads(path.read_text(encoding="utf-8"))
                 except Exception:
-                    self._working_memory = {}
+                    return default
 
-            # 2. Episodic Memory
-            if self.episodic_path.exists():
-                try:
-                    self._episodic_memory = json.loads(self.episodic_path.read_text(encoding="utf-8"))
-                except Exception:
-                    self._episodic_memory = []
-
-            # 3. Semantic Memory
+            self._working_memory = _read_json(self.working_path, {})
+            self._episodic_memory = _read_json(self.episodic_path, [])
             if self.semantic_path.exists():
-                try:
-                    self._semantic_memory = json.loads(self.semantic_path.read_text(encoding="utf-8"))
-                except Exception:
-                    self._semantic_memory = {}
+                self._semantic_memory = _read_json(self.semantic_path, {})
             else:
                 self._migrate_legacy_long_term_memory()
+            self._procedural_memory = _read_json(self.procedural_path, {})
+            self._project_memory = _read_json(self.project_path, {})
+            eng = _read_json(self.engineering_path, {"artifacts": {}, "links": []})
+            if not isinstance(eng, dict) or "artifacts" not in eng:
+                eng = {"artifacts": {}, "links": []}
+            self._engineering_memory = eng
 
-            # 4. Procedural Memory
-            if self.procedural_path.exists():
+            if self.sensitive_path.exists():
                 try:
-                    self._procedural_memory = json.loads(self.procedural_path.read_text(encoding="utf-8"))
+                    from core.security import decrypt_sensitive_data
+                    dec = decrypt_sensitive_data(self.sensitive_path.read_text(encoding="utf-8"))
+                    if isinstance(dec, dict):
+                        self._sensitive_memory = dec
                 except Exception:
-                    self._procedural_memory = {}
+                    self._sensitive_memory = {}
 
     def _save_semantic(self) -> None:
         with _LOCK:
-            self.semantic_path.write_text(
-                json.dumps(self._semantic_memory, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            _atomic_write_text(self.semantic_path, json.dumps(self._semantic_memory, indent=2, ensure_ascii=False))
 
     def _save_episodic(self) -> None:
         with _LOCK:
-            # Keep most recent 500 episodic events
             if len(self._episodic_memory) > 500:
                 self._episodic_memory = self._episodic_memory[-500:]
-            self.episodic_path.write_text(
-                json.dumps(self._episodic_memory, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            _atomic_write_text(self.episodic_path, json.dumps(self._episodic_memory, indent=2, ensure_ascii=False))
 
     def _save_working(self) -> None:
         with _LOCK:
-            self.working_path.write_text(
-                json.dumps(self._working_memory, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            _atomic_write_text(self.working_path, json.dumps(self._working_memory, indent=2, ensure_ascii=False))
+
+    def _save_procedural(self) -> None:
+        with _LOCK:
+            _atomic_write_text(self.procedural_path, json.dumps(self._procedural_memory, indent=2, ensure_ascii=False))
+
+    def _save_projects(self) -> None:
+        with _LOCK:
+            _atomic_write_text(self.project_path, json.dumps(self._project_memory, indent=2, ensure_ascii=False))
+
+    def _save_engineering(self) -> None:
+        with _LOCK:
+            _atomic_write_text(self.engineering_path, json.dumps(self._engineering_memory, indent=2, ensure_ascii=False))
+
+    def _save_sensitive(self) -> None:
+        with _LOCK:
+            from core.security import encrypt_sensitive_data
+            enc = encrypt_sensitive_data(self._sensitive_memory)
+            _atomic_write_text(self.sensitive_path, enc, mode=0o600)
 
     def _migrate_legacy_long_term_memory(self) -> None:
         """Migrate existing legacy memory/long_term.json into structured semantic facts."""
@@ -517,6 +588,427 @@ class MemoryEngine:
     def get_working_context(self) -> dict[str, Any]:
         with _LOCK:
             return dict(self._working_memory)
+
+    # ── Epistemic & Versioned Semantic Memory (Never Silent Overwrite) ────────
+
+    def store_epistemic_fact(
+        self,
+        category: str,
+        subject: str,
+        predicate: str,
+        value: str,
+        epistemic_status: str = "observed_fact",
+        source_ref: str = "",
+        confidence: float = 0.9,
+        force_update: bool = False,
+    ) -> dict[str, Any]:
+        """Store a versioned fact distinguishing observed facts, user assertions,
+        model hypotheses, and experimentally verified facts. Never silently overwrites."""
+        status = epistemic_status if epistemic_status in EPISTEMIC_STATUSES else "observed_fact"
+        key = f"{category.strip().lower()}_{subject.strip().lower()}_{predicate.strip().lower()}"
+        val_clean = redact_secrets(str(value).strip())
+        now = time.time()
+
+        with _LOCK:
+            existing = self._semantic_memory.get(key)
+            if existing:
+                old_val = str(existing.get("object_value", ""))
+                if old_val.lower() == val_clean.lower():
+                    # Duplicate detection — bump confidence/verification timestamp without duplicating
+                    existing["updated_at"] = now
+                    existing["confidence"] = max(float(existing.get("confidence", 0.5)), float(confidence))
+                    self._save_semantic()
+                    return {"ok": True, "action": "deduplicated", "fact_id": key, "fact": dict(existing)}
+
+                old_status = existing.get("epistemic_status", "user_assertion")
+                # Never allow an unverified hypothesis to silently overwrite verified/user-asserted memory
+                if status == "model_hypothesis" and old_status in ("experimentally_verified", "user_assertion") and not force_update:
+                    return {
+                        "ok": False,
+                        "action": "contradiction_blocked",
+                        "fact_id": key,
+                        "existing_value": old_val,
+                        "existing_status": old_status,
+                        "proposed_value": val_clean,
+                        "proposed_status": status,
+                    }
+
+                # Preserve full version history before updating
+                history = list(existing.get("version_history", []))
+                history.append({
+                    "version": len(history) + 1,
+                    "object_value": old_val,
+                    "epistemic_status": old_status,
+                    "confidence": existing.get("confidence", 1.0),
+                    "source_ref": existing.get("source_ref", existing.get("source_context", "")),
+                    "archived_at": now,
+                })
+                existing["version_history"] = history
+                existing["object_value"] = val_clean
+                existing["epistemic_status"] = status
+                existing["source_ref"] = source_ref
+                existing["confidence"] = float(confidence)
+                existing["verified"] = status in ("experimentally_verified", "observed_fact", "user_assertion")
+                existing["updated_at"] = now
+                self._save_semantic()
+                return {"ok": True, "action": "versioned_update", "fact_id": key, "fact": dict(existing)}
+
+            entry = {
+                "fact_id": key,
+                "category": category.strip().lower(),
+                "subject": subject.strip(),
+                "predicate": predicate.strip(),
+                "object_value": val_clean,
+                "epistemic_status": status,
+                "classification": "confirmed_fact" if status != "model_hypothesis" else "assistant_inference",
+                "provenance": status,
+                "source_ref": source_ref,
+                "confidence": float(confidence),
+                "verified": status in ("experimentally_verified", "observed_fact", "user_assertion"),
+                "version_history": [],
+                "created_at": now,
+                "updated_at": now,
+            }
+            self._semantic_memory[key] = entry
+            self._save_semantic()
+            return {"ok": True, "action": "created", "fact_id": key, "fact": dict(entry)}
+
+    # ── Domain 4: Procedural Memory ───────────────────────────────────────────
+
+    def store_procedure(
+        self,
+        name: str,
+        steps: list[str],
+        domain: str = "general",
+        verified: bool = False,
+        source_ref: str = "",
+    ) -> dict[str, Any]:
+        """Store or version a learned procedural method/playbook."""
+        pid = re.sub(r"[^a-z0-9_]+", "_", name.strip().lower()).strip("_") or f"proc_{uuid.uuid4().hex[:6]}"
+        now = time.time()
+        with _LOCK:
+            existing = self._procedural_memory.get(pid)
+            history = list(existing.get("version_history", [])) if existing else []
+            if existing:
+                history.append({
+                    "version": len(history) + 1,
+                    "steps": existing.get("steps", []),
+                    "verified": existing.get("verified", False),
+                    "archived_at": now,
+                })
+            rec = {
+                "procedure_id": pid,
+                "name": name.strip(),
+                "domain": domain.strip().lower(),
+                "steps": [redact_secrets(str(s)) for s in steps],
+                "verified": bool(verified),
+                "success_count": (existing.get("success_count", 0) if existing else 0) + (1 if verified else 0),
+                "source_ref": source_ref,
+                "version_history": history,
+                "created_at": existing.get("created_at", now) if existing else now,
+                "updated_at": now,
+            }
+            self._procedural_memory[pid] = rec
+            self._save_procedural()
+            return dict(rec)
+
+    def get_procedure(self, name_or_id: str) -> dict[str, Any] | None:
+        key = re.sub(r"[^a-z0-9_]+", "_", name_or_id.strip().lower()).strip("_")
+        with _LOCK:
+            if key in self._procedural_memory:
+                return dict(self._procedural_memory[key])
+            for rec in self._procedural_memory.values():
+                if name_or_id.strip().lower() in rec.get("name", "").lower():
+                    return dict(rec)
+        return None
+
+    # ── Domain 5: Project Memory & Continuity ─────────────────────────────────
+
+    def save_project_state(
+        self,
+        project_id: str,
+        objective: str,
+        current_state: str,
+        last_completed_actions: list[str] | None = None,
+        decisions: list[str] | None = None,
+        open_issues: list[str] | None = None,
+        relevant_files: list[str] | None = None,
+        execution_results: list[dict[str, Any]] | None = None,
+        next_recommended_operation: str = "",
+    ) -> dict[str, Any]:
+        """Persist versioned project state for seamless continuity across restarts."""
+        pid = re.sub(r"[^a-z0-9_\-]+", "_", project_id.strip().lower()).strip("_")
+        now = time.time()
+        with _LOCK:
+            existing = self._project_memory.get(pid)
+            history = list(existing.get("version_history", [])) if existing else []
+            if existing:
+                history.append({
+                    "version": len(history) + 1,
+                    "objective": existing.get("objective", ""),
+                    "current_state": existing.get("current_state", ""),
+                    "next_recommended_operation": existing.get("next_recommended_operation", ""),
+                    "archived_at": now,
+                })
+            rec = {
+                "project_id": pid,
+                "objective": objective.strip(),
+                "current_state": current_state.strip(),
+                "last_completed_actions": list(last_completed_actions or (existing.get("last_completed_actions", []) if existing else [])),
+                "decisions": list(decisions or (existing.get("decisions", []) if existing else [])),
+                "open_issues": list(open_issues or (existing.get("open_issues", []) if existing else [])),
+                "relevant_files": list(relevant_files or (existing.get("relevant_files", []) if existing else [])),
+                "execution_results": list(execution_results or (existing.get("execution_results", []) if existing else [])),
+                "next_recommended_operation": next_recommended_operation.strip(),
+                "version_history": history,
+                "created_at": existing.get("created_at", now) if existing else now,
+                "updated_at": now,
+            }
+            self._project_memory[pid] = rec
+            self._save_projects()
+            return dict(rec)
+
+    def resume_project(self, project_id: str) -> dict[str, Any] | None:
+        """Retrieve complete project continuity dossier across application restarts."""
+        pid = re.sub(r"[^a-z0-9_\-]+", "_", project_id.strip().lower()).strip("_")
+        with _LOCK:
+            rec = self._project_memory.get(pid)
+            return dict(rec) if rec else None
+
+    # ── Domain 6: Engineering Memory (Provenance & Revision Graph) ────────────
+
+    def record_engineering_artifact(
+        self,
+        artifact_type: str,
+        project_id: str,
+        revision: str,
+        data: dict[str, Any],
+        parent_ids: list[str] | None = None,
+        source_ref: str = "",
+        epistemic_status: str = "experimentally_verified",
+    ) -> dict[str, Any]:
+        """Record a versioned engineering artifact with explicit parent provenance links."""
+        atype = artifact_type.strip().lower()
+        if atype not in ENGINEERING_ENTITY_TYPES:
+            raise ValueError(f"Unsupported engineering artifact_type '{atype}'. Must be one of {sorted(ENGINEERING_ENTITY_TYPES)}")
+        status = epistemic_status if epistemic_status in EPISTEMIC_STATUSES else "experimentally_verified"
+        art_id = f"{project_id.strip().lower()}:{atype}:{revision.strip()}"
+        now = time.time()
+
+        with _LOCK:
+            artifacts = self._engineering_memory.setdefault("artifacts", {})
+            links = self._engineering_memory.setdefault("links", [])
+            existing = artifacts.get(art_id)
+            history = list(existing.get("version_history", [])) if existing else []
+            if existing:
+                history.append({"data": existing.get("data", {}), "archived_at": now})
+
+            entry = {
+                "artifact_id": art_id,
+                "artifact_type": atype,
+                "project_id": project_id.strip().lower(),
+                "revision": revision.strip(),
+                "data": data,
+                "epistemic_status": status,
+                "source_ref": source_ref,
+                "version_history": history,
+                "created_at": existing.get("created_at", now) if existing else now,
+                "updated_at": now,
+            }
+            artifacts[art_id] = entry
+
+            for parent in (parent_ids or []):
+                edge = {"from": parent, "to": art_id, "relation": "derived_from", "timestamp": now}
+                if not any(l["from"] == parent and l["to"] == art_id for l in links):
+                    links.append(edge)
+
+            self._save_engineering()
+            return dict(entry)
+
+    def get_engineering_lineage(self, project_id: str) -> dict[str, Any]:
+        """Return all engineering artifacts and revision provenance links for a circuit project."""
+        pid = project_id.strip().lower()
+        with _LOCK:
+            arts = {
+                aid: dict(a)
+                for aid, a in self._engineering_memory.get("artifacts", {}).items()
+                if a.get("project_id") == pid
+            }
+            links = [
+                dict(l)
+                for l in self._engineering_memory.get("links", [])
+                if l.get("to") in arts or l.get("from") in arts
+            ]
+            return {"project_id": pid, "artifacts": arts, "links": links, "count": len(arts)}
+
+    # ── Encrypted Sensitive Records, Search, Consolidation, Forgetting & Backups ──
+
+    def store_sensitive_record(self, key: str, payload: dict[str, Any], source_ref: str = "") -> dict[str, Any]:
+        """Store an encrypted sensitive record at rest via Fernet (0o600 permissions)."""
+        k = key.strip().lower()
+        now = time.time()
+        with _LOCK:
+            self._sensitive_memory[k] = {"key": k, "payload": payload, "source_ref": source_ref, "updated_at": now}
+            self._save_sensitive()
+            return {"ok": True, "key": k, "encrypted": True}
+
+    def get_sensitive_record(self, key: str) -> dict[str, Any] | None:
+        k = key.strip().lower()
+        with _LOCK:
+            rec = self._sensitive_memory.get(k)
+            return dict(rec) if rec else None
+
+    def search_all_domains(self, query: str, domain: str | None = None, limit: int = 15) -> list[dict[str, Any]]:
+        """Hybrid exact + keyword + token-overlap retrieval across all 6 memory domains."""
+        q_low = (query or "").strip().lower()
+        tokens = set(re.findall(r"[a-z0-9_]+", q_low))
+        if not q_low:
+            return []
+
+        results: list[tuple[float, dict[str, Any]]] = []
+
+        def _score(blob: str) -> float:
+            b_low = blob.lower()
+            exact_bonus = 2.0 + (len(q_low) / max(len(b_low), 1)) if q_low in b_low else 0.0
+            btoks = re.findall(r"[a-z0-9_]+", b_low)
+            if not btoks or not tokens:
+                return exact_bonus
+            # Cosine similarity on term-frequency vectors (semantic lexical vector match)
+            q_counts = {t: 1.0 for t in tokens}
+            b_counts: dict[str, float] = {}
+            for bt in btoks:
+                b_counts[bt] = b_counts.get(bt, 0.0) + 1.0
+            dot = sum(q_counts[t] * b_counts.get(t, 0.0) for t in q_counts)
+            if dot == 0.0:
+                return exact_bonus
+            norm_q = sum(v * v for v in q_counts.values()) ** 0.5
+            norm_b = sum(v * v for v in b_counts.values()) ** 0.5
+            cosine = dot / max(norm_q * norm_b, 1e-9)
+            return exact_bonus + cosine
+
+        with _LOCK:
+            if domain in (None, "all", "semantic"):
+                for fid, f in self._semantic_memory.items():
+                    s = _score(json.dumps(f, default=str))
+                    if s > 0:
+                        results.append((s, {"domain": "semantic", "id": fid, "record": dict(f)}))
+            if domain in (None, "all", "episodic"):
+                for ev in self._episodic_memory:
+                    s = _score(json.dumps(ev, default=str))
+                    if s > 0:
+                        results.append((s, {"domain": "episodic", "id": ev.get("event_id", ""), "record": dict(ev)}))
+            if domain in (None, "all", "procedural"):
+                for pid, pr in self._procedural_memory.items():
+                    s = _score(json.dumps(pr, default=str))
+                    if s > 0:
+                        results.append((s, {"domain": "procedural", "id": pid, "record": dict(pr)}))
+            if domain in (None, "all", "project"):
+                for pid, pj in self._project_memory.items():
+                    s = _score(json.dumps(pj, default=str))
+                    if s > 0:
+                        results.append((s, {"domain": "project", "id": pid, "record": dict(pj)}))
+            if domain in (None, "all", "engineering"):
+                for aid, art in self._engineering_memory.get("artifacts", {}).items():
+                    s = _score(json.dumps(art, default=str))
+                    if s > 0:
+                        results.append((s, {"domain": "engineering", "id": aid, "record": dict(art)}))
+            if domain in (None, "all", "working"):
+                if self._working_memory:
+                    s = _score(json.dumps(self._working_memory, default=str))
+                    if s > 0:
+                        results.append((s, {"domain": "working", "id": "active", "record": dict(self._working_memory)}))
+
+        results.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in results[:limit]]
+
+    def consolidate_memories(self) -> dict[str, int]:
+        """Deduplicate identical episodic summaries and normalize memory stores."""
+        with _LOCK:
+            seen_ep: set[str] = set()
+            deduped_ep: list[dict[str, Any]] = []
+            removed = 0
+            for ev in self._episodic_memory:
+                sig = f"{ev.get('event_type', '')}:{str(ev.get('summary', '')).strip().lower()}"
+                if sig in seen_ep:
+                    removed += 1
+                    continue
+                seen_ep.add(sig)
+                deduped_ep.append(ev)
+            if removed:
+                self._episodic_memory = deduped_ep
+                self._save_episodic()
+            return {"episodic_removed": removed, "episodic_remaining": len(self._episodic_memory)}
+
+    def forget(self, target: str, domain: str = "all") -> dict[str, Any]:
+        """User-controlled forgetting across all domains + encrypted sensitive store."""
+        q = (target or "").strip().lower()
+        removed = 0
+        with _LOCK:
+            if domain in ("all", "semantic"):
+                for k in list(self._semantic_memory.keys()):
+                    if q in k.lower() or q in str(self._semantic_memory[k].get("object_value", "")).lower():
+                        del self._semantic_memory[k]
+                        removed += 1
+                if removed:
+                    self._save_semantic()
+            if domain in ("all", "project"):
+                if q in self._project_memory:
+                    del self._project_memory[q]
+                    removed += 1
+                    self._save_projects()
+            if domain in ("all", "procedural"):
+                if q in self._procedural_memory:
+                    del self._procedural_memory[q]
+                    removed += 1
+                    self._save_procedural()
+            if domain in ("all", "sensitive"):
+                if q in self._sensitive_memory:
+                    del self._sensitive_memory[q]
+                    removed += 1
+                    self._save_sensitive()
+            if domain in ("all", "engineering"):
+                arts = self._engineering_memory.get("artifacts", {})
+                for aid in list(arts.keys()):
+                    if q in aid.lower():
+                        del arts[aid]
+                        removed += 1
+                if removed:
+                    self._save_engineering()
+        return {"ok": True, "removed": removed, "target": target}
+
+    def create_backup(self, label: str = "") -> Path:
+        """Create a timestamped atomic backup snapshot of all memory domain files."""
+        ts = time.strftime("%Y%m%d_%H%M%S") + f"_{uuid.uuid4().hex[:4]}"
+        bdir = self.backups_dir / (f"{ts}_{label}" if label else ts)
+        bdir.mkdir(parents=True, exist_ok=True)
+        with _LOCK:
+            for p in (
+                self.working_path, self.episodic_path, self.semantic_path,
+                self.procedural_path, self.project_path, self.engineering_path,
+                self.sensitive_path,
+            ):
+                if p.exists():
+                    shutil.copy2(p, bdir / p.name)
+        return bdir
+
+    def recover_from_backup(self, backup_dir: Path | None = None) -> dict[str, Any]:
+        """Restore memory stores from a specified or latest backup snapshot after crash/corruption."""
+        with _LOCK:
+            target = Path(backup_dir) if backup_dir else None
+            if target is None:
+                if not self.backups_dir.exists():
+                    return {"ok": False, "error": "No backups directory found."}
+                candidates = sorted([p for p in self.backups_dir.iterdir() if p.is_dir()], reverse=True)
+                if not candidates:
+                    return {"ok": False, "error": "No backup snapshots available."}
+                target = candidates[0]
+            restored = []
+            for src in target.iterdir():
+                if src.is_file():
+                    shutil.copy2(src, self.mem_dir / src.name)
+                    restored.append(src.name)
+            self._load_all()
+            return {"ok": True, "backup": str(target), "restored_files": sorted(restored)}
 
     # ── Legacy Synchronization Helpers ─────────────────────────────────────────
 

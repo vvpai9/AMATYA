@@ -1336,6 +1336,65 @@ TOOL_PERMISSION_MATRIX: dict[str, dict[str, Any]] = {
         "enroll": PermissionTier.CRITICAL_SECURITY,
         "delete_profile": PermissionTier.CRITICAL_SECURITY,
     },
+
+    # Explicitly classified productivity, spatial, media, and JARVIS executive tools
+    "google_maps": {"default_tier": PermissionTier.GENERAL_CONVERSATION},
+    "media_search": {"default_tier": PermissionTier.GENERAL_CONVERSATION},
+    "specialist_intelligence": {"default_tier": PermissionTier.GENERAL_CONVERSATION},
+    "holo_assistant": {"default_tier": PermissionTier.GENERAL_CONVERSATION},
+    "travel_booking": {"default_tier": PermissionTier.GENERAL_CONVERSATION},
+    "writing_assistant": {"default_tier": PermissionTier.GENERAL_CONVERSATION},
+    "background_tasks": {
+        "default_tier": PermissionTier.GENERAL_CONVERSATION,
+        "status": PermissionTier.GENERAL_CONVERSATION,
+        "list": PermissionTier.GENERAL_CONVERSATION,
+        "cancel": PermissionTier.PRIVATE_FILES,
+    },
+    "routines": {
+        "default_tier": PermissionTier.PRIVATE_FILES,
+        "list": PermissionTier.GENERAL_CONVERSATION,
+        "status": PermissionTier.GENERAL_CONVERSATION,
+        "add": PermissionTier.PRIVATE_FILES,
+        "delete": PermissionTier.SENSITIVE_SYSTEM,
+    },
+    "quick_notes": {
+        "default_tier": PermissionTier.PRIVATE_FILES,
+        "list": PermissionTier.GENERAL_CONVERSATION,
+        "read": PermissionTier.GENERAL_CONVERSATION,
+        "show": PermissionTier.GENERAL_CONVERSATION,
+        "view": PermissionTier.GENERAL_CONVERSATION,
+        "get": PermissionTier.GENERAL_CONVERSATION,
+        "add": PermissionTier.PRIVATE_FILES,
+        "create": PermissionTier.PRIVATE_FILES,
+    },
+    "download_manager": {
+        "default_tier": PermissionTier.PRIVATE_FILES,
+        "list": PermissionTier.GENERAL_CONVERSATION,
+        "status": PermissionTier.GENERAL_CONVERSATION,
+        "download": PermissionTier.PRIVATE_FILES,
+    },
+    "executive_assistant": {
+        "default_tier": PermissionTier.GENERAL_CONVERSATION,
+        "plan_day": PermissionTier.GENERAL_CONVERSATION,
+        "prep_meeting": PermissionTier.GENERAL_CONVERSATION,
+        "check_followups": PermissionTier.GENERAL_CONVERSATION,
+        "advise_decision": PermissionTier.GENERAL_CONVERSATION,
+        "end_of_day_review": PermissionTier.GENERAL_CONVERSATION,
+        "track_followup": PermissionTier.PRIVATE_FILES,
+        "complete_followup": PermissionTier.PRIVATE_FILES,
+        "delegate_goal": PermissionTier.PRIVATE_FILES,
+    },
+    "jarvis_protocols": {
+        "default_tier": PermissionTier.GENERAL_CONVERSATION,
+        "status_report": PermissionTier.GENERAL_CONVERSATION,
+        "morning_routine": PermissionTier.GENERAL_CONVERSATION,
+        "deep_work": PermissionTier.GENERAL_CONVERSATION,
+        "lullaby": PermissionTier.GENERAL_CONVERSATION,
+        "workshop": PermissionTier.GENERAL_CONVERSATION,
+        "house_party": PermissionTier.PRIVATE_FILES,
+        "clean_slate": PermissionTier.SENSITIVE_SYSTEM,
+        "red_alert": PermissionTier.SENSITIVE_SYSTEM,
+    },
 }
 
 
@@ -1355,7 +1414,11 @@ def classify_tool_permission(
     act = str(action or "").strip().lower()
 
     if not act and parameters and isinstance(parameters, dict):
-        act = str(parameters.get("action", "") or parameters.get("sub_action", "")).strip().lower()
+        act = str(
+            parameters.get("action", "")
+            or parameters.get("sub_action", "")
+            or parameters.get("protocol", "")
+        ).strip().lower()
 
     # Look up tool in matrix
     spec = TOOL_PERMISSION_MATRIX.get(tool)

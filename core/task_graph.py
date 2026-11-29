@@ -19,16 +19,20 @@ logger = logging.getLogger(__name__)
 
 
 class TaskState(str, Enum):
+    CREATED = "CREATED"
     PENDING = "PENDING"
     PLANNED = "PLANNED"
+    APPROVED = "APPROVED"
+    QUEUED = "QUEUED"
     WAITING_FOR_APPROVAL = "WAITING_FOR_APPROVAL"
     READY = "READY"
     RUNNING = "RUNNING"
     PAUSED = "PAUSED"
+    VERIFYING = "VERIFYING"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
+    BLOCKED = "BLOCKED"
     CANCELLED = "CANCELLED"
-    VERIFYING = "VERIFYING"
 
 
 # Alias for compatibility
@@ -37,15 +41,19 @@ TaskStatus = TaskState
 
 # Valid state transitions
 VALID_TRANSITIONS: Dict[TaskState, Set[TaskState]] = {
-    TaskState.PENDING: {TaskState.PLANNED, TaskState.READY, TaskState.CANCELLED},
-    TaskState.PLANNED: {TaskState.WAITING_FOR_APPROVAL, TaskState.READY, TaskState.RUNNING, TaskState.CANCELLED},
-    TaskState.WAITING_FOR_APPROVAL: {TaskState.READY, TaskState.CANCELLED, TaskState.FAILED},
-    TaskState.READY: {TaskState.RUNNING, TaskState.PAUSED, TaskState.CANCELLED},
-    TaskState.RUNNING: {TaskState.VERIFYING, TaskState.COMPLETED, TaskState.FAILED, TaskState.PAUSED, TaskState.CANCELLED},
-    TaskState.VERIFYING: {TaskState.COMPLETED, TaskState.FAILED, TaskState.RUNNING},
+    TaskState.CREATED: {TaskState.PLANNED, TaskState.PENDING, TaskState.QUEUED, TaskState.CANCELLED},
+    TaskState.PENDING: {TaskState.PLANNED, TaskState.QUEUED, TaskState.READY, TaskState.BLOCKED, TaskState.CANCELLED},
+    TaskState.PLANNED: {TaskState.WAITING_FOR_APPROVAL, TaskState.APPROVED, TaskState.QUEUED, TaskState.READY, TaskState.RUNNING, TaskState.BLOCKED, TaskState.CANCELLED},
+    TaskState.APPROVED: {TaskState.QUEUED, TaskState.READY, TaskState.RUNNING, TaskState.CANCELLED},
+    TaskState.QUEUED: {TaskState.READY, TaskState.RUNNING, TaskState.BLOCKED, TaskState.CANCELLED},
+    TaskState.WAITING_FOR_APPROVAL: {TaskState.APPROVED, TaskState.READY, TaskState.BLOCKED, TaskState.CANCELLED, TaskState.FAILED},
+    TaskState.READY: {TaskState.RUNNING, TaskState.PAUSED, TaskState.BLOCKED, TaskState.CANCELLED},
+    TaskState.RUNNING: {TaskState.VERIFYING, TaskState.COMPLETED, TaskState.FAILED, TaskState.PAUSED, TaskState.BLOCKED, TaskState.CANCELLED},
+    TaskState.VERIFYING: {TaskState.COMPLETED, TaskState.FAILED, TaskState.RUNNING, TaskState.BLOCKED},
     TaskState.PAUSED: {TaskState.READY, TaskState.RUNNING, TaskState.CANCELLED},
+    TaskState.BLOCKED: {TaskState.READY, TaskState.QUEUED, TaskState.RUNNING, TaskState.CANCELLED, TaskState.FAILED},
     TaskState.COMPLETED: set(),  # Terminal
-    TaskState.FAILED: {TaskState.READY, TaskState.RUNNING, TaskState.CANCELLED},  # Retryable
+    TaskState.FAILED: {TaskState.READY, TaskState.QUEUED, TaskState.RUNNING, TaskState.CANCELLED},  # Retryable
     TaskState.CANCELLED: set(),  # Terminal
 }
 
@@ -70,6 +78,10 @@ class TaskNode:
     error: Optional[str] = None
     verification_status: str = "unverified"  # unverified | verified | failed
     verification_rule: Optional[str] = None  # e.g. "file_exists:$result.path" or "contains:$result:ok"
+    priority: int = 5  # 1 (highest) to 10 (lowest)
+    agent_role: str = "general"  # general | researcher | engineer | analyst | security | executive
+    idempotency_key: str = ""
+    execution_log: List[str] = field(default_factory=list)
     started_at: Optional[float] = None
     completed_at: Optional[float] = None
 
@@ -119,7 +131,16 @@ class TaskNode:
 
     def mark_cancelled(self, reason: str = "") -> None:
         self.error = reason or "Cancelled."
+        self.execution_log.append(f"CANCELLED: {self.error}")
         self.transition_to(TaskState.CANCELLED)
+
+    def mark_blocked(self, reason: str = "") -> None:
+        self.error = reason or "Blocked."
+        self.execution_log.append(f"BLOCKED: {self.error}")
+        self.transition_to(TaskState.BLOCKED)
+
+    def mark_queued(self) -> None:
+        self.transition_to(TaskState.QUEUED)
 
     def mark_paused(self, reason: str = "") -> None:
         self.error = reason
@@ -226,10 +247,18 @@ class TaskGraph:
         return sorted_nodes
 
     def get_ready_nodes(self) -> List[TaskNode]:
-        """Return nodes whose dependencies are all COMPLETED and are currently in PLANNED or READY state."""
+        """Return runnable nodes whose dependencies are all COMPLETED, ordered by priority (1=highest)."""
         ready: List[TaskNode] = []
+        runnable = (
+            TaskState.CREATED,
+            TaskState.PENDING,
+            TaskState.PLANNED,
+            TaskState.APPROVED,
+            TaskState.QUEUED,
+            TaskState.READY,
+        )
         for node in self.nodes.values():
-            if node.state in (TaskState.PLANNED, TaskState.READY):
+            if node.state in runnable:
                 deps_met = all(
                     self.nodes[dep].state == TaskState.COMPLETED
                     for dep in node.dependencies
@@ -237,6 +266,7 @@ class TaskGraph:
                 )
                 if deps_met:
                     ready.append(node)
+        ready.sort(key=lambda n: (n.priority, n.node_id))
         return ready
 
     def is_complete(self) -> bool:
