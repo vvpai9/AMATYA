@@ -1069,6 +1069,9 @@ TOOL_PERMISSION_MATRIX: dict[str, dict[str, Any]] = {
         "summarize": PermissionTier.GENERAL_CONVERSATION,
         "write": PermissionTier.PRIVATE_FILES,
     },
+    "convert_document_to_markdown": {"default_tier": PermissionTier.PRIVATE_FILES},
+    "pack_codebase": {"default_tier": PermissionTier.PRIVATE_FILES},
+    "browser_use_agent": {"default_tier": PermissionTier.SENSITIVE_SYSTEM},
 
     # Enterprise & Mark-LVII Suite Extensions (Contributed by Aman Kumar @iamTechieAman)
     "ai_trading": {
