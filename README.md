@@ -418,6 +418,20 @@ PYTHONPATH=. ./AMATYA/bin/pytest \
 
 ---
 
+## API Keys & Integrations Setup
+
+AMATYA works out of the box with just a **Gemini API key** (or a local Ollama pipeline). Optional integrations — **Google Maps**, **AI Trading** (Alpha Vantage / Finnhub / Binance), **Travel Booking** (Amadeus / RapidAPI), **WhatsApp Connector** (local WhatsApp Web or Meta Cloud API), **AgentRing VoIP** (`agentring.io`), **Specialist Intelligence**, **Repomix**, **MarkItDown**, and **Browser Use** — can be configured via `memory/config_manager.py`, `config/api_keys.json`, or environment variables.
+
+- Full step-by-step guide: **[docs/user_guide/API_KEYS_SETUP.md](docs/user_guide/API_KEYS_SETUP.md)**
+- Config template: **[config/api_keys.example.json](config/api_keys.example.json)**
+
+```bash
+# Check which service keys are configured (prints True/False only, never secrets)
+python -c "from memory.config_manager import get_service_keys_status; print(get_service_keys_status())"
+```
+
+---
+
 ## Built Upon Mark-LVII & Contributor Acknowledgements
 
 AMATYA is a fork and evolution of **[Mark-LVII by FatihMakes](https://github.com/FatihMakes/Mark-LVII)**. All credit for the foundational architecture goes to FatihMakes. For upstream Mark-LVII documentation, original setup guides, provider configuration, and project background, see the **[Mark-LVII README](https://github.com/FatihMakes/Mark-LVII/blob/main/readme.md)**.
