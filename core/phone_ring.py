@@ -233,13 +233,14 @@ def get_agentring_status() -> AgentRingStatus:
             error="AgentRing is not installed. Install via: pip install 'agentring @ git+https://github.com/mutonby/agentring.git#subdirectory=daemon'",
         )
 
-    # Check ~/.agentring/settings.json or settings.yaml
+    # Check ~/.agentring/config.yaml (v0.2+), settings.json, or settings.yaml
     settings_dir = Path.home() / ".agentring"
-    settings_file = settings_dir / "settings.json"
-    if not settings_file.exists():
-        settings_file = settings_dir / "settings.yaml"
+    settings_file = next(
+        (p for p in (settings_dir / "config.yaml", settings_dir / "settings.json", settings_dir / "settings.yaml") if p.exists()),
+        None,
+    )
 
-    if not settings_file.exists():
+    if settings_file is None and not os.environ.get("AGENTRING_RELAY_URL"):
         return AgentRingStatus(
             installed=True,
             configured=False,
@@ -251,8 +252,8 @@ def get_agentring_status() -> AgentRingStatus:
         from agentring.relay_client import RelayClient
 
         s = load_settings()
-        relay_url = s.relay
-        with RelayClient(s.relay, s.api_key) as client:
+        relay_url = getattr(s, "relay_url", None) or getattr(s, "relay", "")
+        with RelayClient(relay_url, s.api_key) as client:
             devs = client.list_devices()
             return AgentRingStatus(
                 installed=True,
@@ -347,7 +348,8 @@ def agentring_pair() -> dict[str, Any]:
         from agentring.relay_client import RelayClient
 
         s = load_settings()
-        with RelayClient(s.relay, s.api_key) as client:
+        relay_url = getattr(s, "relay_url", None) or getattr(s, "relay", "")
+        with RelayClient(relay_url, s.api_key) as client:
             tok = client.create_pairing_token()
             return {
                 "ok": True,
