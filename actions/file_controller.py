@@ -845,6 +845,25 @@ def file_controller(
         elif action == "info":
             return get_file_info(path, name=name)
 
+        elif action in ("open", "open_file"):
+            from actions.open_app import open_app as _open_app
+            raw_path = params.get("path", "")
+            if raw_path and name:
+                target = str(_resolve_path(raw_path) / name)
+            elif raw_path:
+                target = str(_resolve_path(raw_path))
+            else:
+                target = name or ""
+            return _open_app(
+                parameters={
+                    "app_name": params.get("app_name", ""),
+                    "file_path": target,
+                },
+                response=response,
+                player=player,
+                session_memory=session_memory,
+            )
+
         elif action in ("jump", "zoxide"):
             from core.zoxide_nav import jump_directory
             q = path or name or params.get("query", "")
@@ -866,13 +885,13 @@ def file_controller(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "file_controller",
-    "description": "Manages files and folders: list, create, delete, move, copy, rename, read, write, find, jump (zoxide fast navigation), disk usage.",
+    "description": "Manages files and folders: list, open, create, delete, move, copy, rename, read, write, find, jump (zoxide fast navigation), disk usage.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "list | create_file | create_folder | delete | move | copy | rename | read | write | find | jump | largest | disk_usage | organize_desktop | info"
+                "description": "list | open | create_file | create_folder | delete | move | copy | rename | read | write | find | jump | largest | disk_usage | organize_desktop | info"
             },
             "path": {
                 "type": "STRING",

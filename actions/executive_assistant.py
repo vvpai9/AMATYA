@@ -266,8 +266,16 @@ def _delegate_goal(parameters: dict, player) -> str:
     if not goal:
         return "Tell me the objective you would like me to execute autonomously, sir."
     try:
-        from actions.orchestrator import orchestrator
-        return str(orchestrator({"action": "run", "goal": goal}, player=player))
+        from actions.personal_assistant import personal_assistant
+        return str(personal_assistant(
+            {
+                "action": "execute_task",
+                "objective": goal,
+                "context": str(parameters.get("notes") or ""),
+                "background": bool(parameters.get("background", False)),
+            },
+            player=player,
+        ))
     except Exception:
         # Clean fallback: log as tracked executive item so nothing is ever lost
         guardian = get_guardian()

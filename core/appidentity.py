@@ -161,9 +161,17 @@ ALIASES: dict[str, dict[str, str]] = {
     "figma":              {"Windows": "Figma",             "Darwin": "Figma",                "Linux": "figma"},
     "blender":            {"Windows": "blender",           "Darwin": "Blender",              "Linux": "blender"},
     "word":               {"Windows": "winword",           "Darwin": "Microsoft Word",       "Linux": "libreoffice --writer"},
+    "libreoffice writer": {"Windows": "swriter",           "Darwin": "LibreOffice",          "Linux": "libreoffice --writer"},
+    "writer":             {"Windows": "swriter",           "Darwin": "LibreOffice",          "Linux": "libreoffice --writer"},
     "excel":              {"Windows": "excel",             "Darwin": "Microsoft Excel",      "Linux": "libreoffice --calc"},
+    "libreoffice calc":   {"Windows": "scalc",             "Darwin": "LibreOffice",          "Linux": "libreoffice --calc"},
+    "calc":               {"Windows": "scalc",             "Darwin": "LibreOffice",          "Linux": "libreoffice --calc"},
     "powerpoint":         {"Windows": "powerpnt",          "Darwin": "Microsoft PowerPoint", "Linux": "libreoffice --impress"},
+    "libreoffice impress":{"Windows": "simpress",          "Darwin": "LibreOffice",          "Linux": "libreoffice --impress"},
+    "impress":            {"Windows": "simpress",          "Darwin": "LibreOffice",          "Linux": "libreoffice --impress"},
+    "libreoffice draw":   {"Windows": "sdraw",             "Darwin": "LibreOffice",          "Linux": "libreoffice --draw"},
     "libreoffice":        {"Windows": "soffice",           "Darwin": "LibreOffice",          "Linux": "libreoffice"},
+    "soffice":            {"Windows": "soffice",           "Darwin": "LibreOffice",          "Linux": "libreoffice"},
     "notepad":            {"Windows": "notepad.exe",       "Darwin": "TextEdit",             "Linux": "gedit"},
     "textedit":           {"Windows": "notepad.exe",       "Darwin": "TextEdit",             "Linux": "gedit"},
     "explorer":           {"Windows": "explorer.exe",      "Darwin": "Finder",               "Linux": _LINUX_FM},
@@ -241,18 +249,56 @@ def launcher_name(spoken: str) -> str:
     return spoken
 
 
+# Extra folded process/window tokens for apps whose runtime binary name differs
+# from their launcher command (e.g. `libreoffice --impress` runs as `soffice.bin`,
+# Firefox runs as `firefox-bin`/`firefox-esr`, KDE apps run as `kcalc`/`kate`).
+_RUNTIME_ALIASES: dict[str, tuple[str, ...]] = {
+    "libreoffice": ("soffice", "oosplash", "libreoffice"),
+    "word":        ("soffice", "libreoffice", "writer", "winword"),
+    "writer":      ("soffice", "libreoffice", "writer"),
+    "excel":       ("soffice", "libreoffice", "calc", "excel"),
+    "calc":        ("soffice", "libreoffice", "calc"),
+    "powerpoint":  ("soffice", "libreoffice", "impress", "powerpnt"),
+    "impress":     ("soffice", "libreoffice", "impress"),
+    "firefox":     ("firefox", "firefoxbin", "firefoxesr"),
+    "chrome":      ("chrome", "googlechrome", "chromium"),
+    "vscode":      ("code", "codium"),
+    "terminal":    ("konsole", "gnometerminal", "xterm", "alacritty", "kitty", "terminal"),
+    "calculator":  ("kcalc", "gnomecalculator", "calculator"),
+    "settings":    ("systemsettings", "gnomecontrolcenter", "settings"),
+    "notepad":     ("kate", "kwrite", "gedit", "notepad"),
+    "taskmanager": ("plasmasystemmonitor", "ksysguard", "gnomesystemmonitor", "taskmgr"),
+}
+
+
 def spelling_variants(spoken: str) -> list[str]:
     """Every folded spelling this request could reasonably be running under.
 
     Both the word the user said and the OS launcher name for it, because the
     two differ exactly where it matters: somebody says "vscode" and the process
-    is called `Code`. Deduplicated, empties dropped.
+    is called `Code`, or somebody says "powerpoint" on Linux and the launcher
+    is `libreoffice --impress` whose process is `soffice.bin`.
     """
     out: list[str] = []
-    for candidate in (spoken, launcher_name(spoken)):
+    launched = launcher_name(spoken)
+    # Include the base executable token when launcher_name carries CLI flags
+    # (e.g. "libreoffice --writer" -> "libreoffice" and "writer").
+    candidates = [spoken, launched]
+    if launched and " " in launched:
+        parts = launched.split()
+        candidates.append(parts[0])
+        for tok in parts[1:]:
+            stripped = tok.lstrip("-")
+            if stripped:
+                candidates.append(stripped)
+
+    for candidate in candidates:
         folded = fold(candidate)
         if folded and folded not in out:
             out.append(folded)
+        for extra in _RUNTIME_ALIASES.get(folded, ()):
+            if extra not in out:
+                out.append(extra)
     return out
 
 

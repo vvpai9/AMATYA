@@ -1,79 +1,192 @@
 """
-AMATYA action — open an application, and know whether it actually opened.
+AMATYA action — open an application (or a specific document/file in an app),
+and actually verify that it opened.
 
-WHAT WAS WRONG WITH THIS FILE
-    It answered "Opened Spotify." whenever its launcher returned True, and on
-    Windows the launcher returned True immediately after
-
-        subprocess.Popen(app_name, shell=True)
-
-    which succeeds because a SHELL started — not because an application did. A
-    misspelling, an app that was never installed, an installer that moved:
-    every one of them produced "Opened Spotify.", said out loud, while nothing
-    appeared on screen.
-
-    The same line was also a command injection. `shutil.which(name.split(".")[0])`
-    passed "notepad.exe & whoami" because `which("notepad")` succeeds, and the
-    whole string then went to a shell unquoted. Verified before it was changed.
-
-WHAT IT DOES NOW
+WHAT IT DOES
     * No shell, anywhere. Executables are resolved to a path and started as an
-      argument vector; URI schemes go through the OS handler.
-    * It watches the process table for a NEW process answering to the name, and
-      only says `done` when one appears. When none does, it says `unverified`
-      and the assistant tells the user it could not confirm — which is true,
-      and is something they can act on.
-    * It answers in milliseconds and verifies behind that, so asking to open
-      something no longer costs the conversation one to four seconds.
-
-WHY IT IS NOT A LIST OF APPLICATIONS
-    Nothing here knows in advance what exists. Verification asks the running
-    machine what appeared; matching compares against whatever is running. The
-    alias map in core/appidentity.py covers the handful of names that differ
-    BETWEEN OPERATING SYSTEMS and restricts nothing — every other name falls
-    through untouched, which is what makes software nobody here has heard of
-    work exactly as well as the software we have.
+      argument vector (splitting flags like `libreoffice --impress` safely via
+      shlex); URI schemes go through the OS handler.
+    * Supports opening specific files directly (e.g. `.doc`, `.docx`, `.ppt`,
+      `.pptx`, `.xls`, `.xlsx`, `.odt`, `.odp`, `.pdf`) — including passing
+      `--norestore` and the proper LibreOffice component flag (`--writer`,
+      `--impress`, `--calc`) + absolute file path so LibreOffice opens the
+      exact file instead of getting stuck on the Start Center / New page.
+    * Verifies launch against KWin/Wayland windows, the process table
+      (including runtime binary aliases like `soffice.bin` for LibreOffice and
+      cmdline inspection when reusing a single-instance app), and the spawned
+      process tree, waiting up to 6 s synchronously (returning immediately as
+      soon as confirmed) with background confirmation fallback.
 """
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
+from typing import Optional
 
 from core import appidentity, outcome
 from core.lazyimport import LazyModule, installed
 
 _PYAUTOGUI = installed("pyautogui")
 pyautogui = LazyModule("pyautogui")
+_PSUTIL = installed("psutil")
+psutil = LazyModule("psutil")
 
 _SYSTEM = platform.system()          # "Windows" | "Darwin" | "Linux"
 
-# How long to keep watching for the application to appear. Chosen from the two
-# ends of the range rather than the middle: a text editor is up in a fraction
-# of a second, a game launcher can take ten, and a limit that suits the first
-# reports the second as broken.
-_LAUNCH_TIMEOUT = 12.0
+# Fast synchronous verification budget (polls every 0.25 s and returns the
+# moment the window/process appears; 6 s covers LibreOffice/VS Code cold starts
+# without making the user wait unnecessarily for fast apps).
+_SYNC_VERIFY_TIMEOUT = 6.0
+# Total background verification timeout for unusually slow apps (e.g. game launchers).
+_LAUNCH_TIMEOUT = 15.0
 _RECENT_LAUNCHES: dict[str, float] = {}
 _LAUNCH_COOLDOWN_SEC = 8.0
-
-# Nothing here is a keyword list. The Start-Menu / Spotlight fallback types the
-# name and presses Enter, which is what a person does, and works in every
-# language the desktop is running in.
 _SEARCH_SETTLE = 0.8
 
+_LIBREOFFICE_EXT_FLAGS: dict[str, str] = {
+    ".doc":  "--writer",
+    ".docx": "--writer",
+    ".odt":  "--writer",
+    ".rtf":  "--writer",
+    ".ott":  "--writer",
+    ".wps":  "--writer",
+    ".ppt":  "--impress",
+    ".pptx": "--impress",
+    ".odp":  "--impress",
+    ".pps":  "--impress",
+    ".ppsx": "--impress",
+    ".otp":  "--impress",
+    ".xls":  "--calc",
+    ".xlsx": "--calc",
+    ".ods":  "--calc",
+    ".ots":  "--calc",
+    ".csv":  "--calc",
+    ".tsv":  "--calc",
+    ".odg":  "--draw",
+    ".odf":  "--draw",
+}
+
+_LIBREOFFICE_APP_NAMES = {
+    "libreoffice", "soffice", "word", "writer", "libreoffice writer",
+    "powerpoint", "impress", "libreoffice impress",
+    "excel", "calc", "libreoffice calc", "draw", "libreoffice draw",
+}
+
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  Per-OS launching — no shell on any path
+#  File path resolution & LibreOffice command builder
+# ─────────────────────────────────────────────────────────────────────────────
+def _resolve_file_path(file_path: str) -> Optional[str]:
+    """Resolve a user-supplied file path or spoken filename to an absolute path.
+
+    Checks exact/expanded paths first, then common user directories
+    (Documents, Desktop, Downloads, Home) with case-insensitive filename/stem
+    matching so spoken requests like "open quarterly_report.pptx" work even
+    when the user did not dictate the full directory path.
+    """
+    raw = (file_path or "").strip().strip('"').strip("'")
+    if not raw:
+        return None
+
+    expanded = os.path.expanduser(os.path.expandvars(raw))
+    if os.path.exists(expanded):
+        return os.path.abspath(expanded)
+
+    home = Path.home()
+    search_roots = [
+        Path.cwd(),
+        home / "Documents",
+        home / "Desktop",
+        home / "Downloads",
+        home,
+    ]
+
+    # 1. Exact relative match under common roots
+    for root in search_roots:
+        candidate = root / expanded
+        if candidate.exists():
+            return str(candidate.resolve())
+
+    # 2. Case-insensitive filename or stem match (up to depth 2 under common roots)
+    target_lower = Path(expanded).name.lower()
+    target_stem = Path(expanded).stem.lower()
+    best_partial: Optional[Path] = None
+
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        try:
+            for dirpath, dirnames, filenames in os.walk(root):
+                depth = len(Path(dirpath).relative_to(root).parts)
+                # Skip hidden/venv/node_modules dirs and bound depth
+                dirnames[:] = [
+                    d for d in dirnames
+                    if not d.startswith(".") and d not in ("node_modules", "__pycache__", "venv", ".venv")
+                ]
+                if depth > 2:
+                    dirnames[:] = []
+                    continue
+                for fname in filenames:
+                    fl = fname.lower()
+                    if fl == target_lower:
+                        return str((Path(dirpath) / fname).resolve())
+                    if best_partial is None and target_stem and len(target_stem) >= 3:
+                        if Path(fname).stem.lower() == target_stem:
+                            best_partial = Path(dirpath) / fname
+        except Exception:
+            continue
+
+    return str(best_partial.resolve()) if best_partial else None
+
+
+def _is_libreoffice_request(spoken: str, launcher_name: str, resolved_file: Optional[str]) -> bool:
+    sp = (spoken or "").lower().strip()
+    ln = (launcher_name or "").lower().strip()
+    if sp in _LIBREOFFICE_APP_NAMES or ln.startswith("libreoffice") or ln.startswith("soffice"):
+        return True
+    if resolved_file and (not sp or sp in ("default", "file", "document", "presentation")):
+        ext = Path(resolved_file).suffix.lower()
+        if ext in _LIBREOFFICE_EXT_FLAGS:
+            return True
+    return False
+
+
+def _build_libreoffice_cmd(launcher_name: str, resolved_file: Optional[str]) -> Optional[list[str]]:
+    """Build a direct LibreOffice argv list that skips Start Center & recovery."""
+    binary = shutil.which("libreoffice") or shutil.which("soffice")
+    if not binary:
+        return None
+
+    cmd = [binary, "--norestore"]
+
+    # Determine component flag: file extension takes precedence over generic app alias
+    flag: Optional[str] = None
+    if resolved_file:
+        ext = Path(resolved_file).suffix.lower()
+        flag = _LIBREOFFICE_EXT_FLAGS.get(ext)
+    if not flag and launcher_name:
+        for tok in shlex.split(launcher_name):
+            if tok in ("--writer", "--impress", "--calc", "--draw", "--math", "--base"):
+                flag = tok
+                break
+    if flag:
+        cmd.append(flag)
+
+    if resolved_file:
+        cmd.append(resolved_file)
+
+    return cmd
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Per-OS launching — no shell on any path; returns (requested, spawned_pid)
 # ─────────────────────────────────────────────────────────────────────────────
 def _desktop_search(app_name: str) -> bool:
-    """Type the name into the desktop's own search and press Enter.
-
-    The last resort, and the only one that reaches Store apps, shortcuts and
-    anything else with no executable on PATH. It is also the one that cannot be
-    verified from its own return value — which is fine, because nothing here is
-    trusted on its own any more; the process table decides.
-    """
+    """Type the name into the desktop's own search and press Enter."""
     if not _PYAUTOGUI:
         return False
     try:
@@ -91,67 +204,100 @@ def _desktop_search(app_name: str) -> bool:
         return False
 
 
-def _launch_windows(app_name: str) -> bool:
-    """-> was a launch REQUESTED successfully. Never 'did it open'.
+def _launch_windows(app_name: str, file_path: Optional[str] = None) -> tuple[bool, Optional[int]]:
+    """-> (was_requested, spawned_pid). Never 'did it open'."""
+    if file_path and not app_name:
+        try:
+            os.startfile(file_path)              # noqa: S606
+            return True, None
+        except Exception as exc:
+            print(f"[open_app] startfile failed for {file_path!r}: {exc}")
+            return False, None
 
-    Three routes, none of them a shell:
+    tokens = shlex.split(app_name) if app_name else []
+    exe = tokens[0] if tokens else app_name
+    extra_args = tokens[1:] if len(tokens) > 1 else []
 
-      1. an executable on PATH, started as a one-element argument vector. The
-         old code passed the raw string with shell=True, which is what let
-         "notepad.exe & whoami" run two things.
-      2. a URI scheme such as `ms-settings:` — handed to the OS handler with
-         os.startfile, which is what the shell would have called anyway,
-         without a command line for anything to be appended to.
-      3. the Start Menu, typed like a person would.
-    """
-    resolved = shutil.which(app_name)
+    resolved = shutil.which(exe) if exe else None
     if resolved:
         try:
-            subprocess.Popen(
-                [resolved],
+            argv = [resolved, *extra_args]
+            if file_path:
+                argv.append(file_path)
+            proc = subprocess.Popen(
+                argv,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            return True
+            return True, proc.pid
         except Exception as exc:
             print(f"[open_app] Popen failed for {resolved!r}: {exc}")
 
-    # A scheme, not a path: "ms-settings:", "spotify:", "steam://run/...".
-    # Checked before ":" appears anywhere else — a Windows path has one too,
-    # at index 1, and that is a file, not a scheme.
+    if file_path:
+        try:
+            os.startfile(file_path)              # noqa: S606
+            return True, None
+        except Exception as exc:
+            print(f"[open_app] startfile failed for {file_path!r}: {exc}")
+
+    # URI scheme such as "ms-settings:", "spotify:", "steam://run/..."
     scheme, _, rest = app_name.partition(":")
     if rest and scheme and scheme.isalnum() and len(scheme) > 1:
         try:
-            os.startfile(app_name)               # noqa: S606 — no shell involved
-            return True
+            os.startfile(app_name)               # noqa: S606
+            return True, None
         except Exception as exc:
             print(f"[open_app] startfile failed for {app_name!r}: {exc}")
 
-    return _desktop_search(app_name)
+    return _desktop_search(app_name), None
 
 
-def _launch_macos(app_name: str) -> bool:
+def _launch_macos(app_name: str, file_path: Optional[str] = None) -> tuple[bool, Optional[int]]:
+    if file_path and not app_name:
+        try:
+            result = subprocess.run(["open", file_path], capture_output=True, timeout=8)
+            if result.returncode == 0:
+                return True, None
+        except Exception:
+            pass
+        return False, None
+
     for candidate in (app_name, f"{app_name}.app"):
         try:
-            result = subprocess.run(
-                ["open", "-a", candidate], capture_output=True, timeout=8
-            )
+            argv = ["open", "-a", candidate]
+            if file_path:
+                argv.append(file_path)
+            result = subprocess.run(argv, capture_output=True, timeout=8)
             if result.returncode == 0:
-                return True
+                return True, None
         except Exception:
             pass
 
-    binary = shutil.which(app_name) or shutil.which(app_name.lower())
+    tokens = shlex.split(app_name) if app_name else []
+    exe = tokens[0] if tokens else app_name
+    extra_args = tokens[1:] if len(tokens) > 1 else []
+    binary = shutil.which(exe) or shutil.which(exe.lower()) if exe else None
     if binary:
         try:
-            subprocess.Popen(
-                [binary], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            argv = [binary, *extra_args]
+            if file_path:
+                argv.append(file_path)
+            proc = subprocess.Popen(
+                argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
-            return True
+            return True, proc.pid
         except Exception:
             pass
 
-    return _desktop_search(app_name)
+    if file_path:
+        try:
+            result = subprocess.run(["open", file_path], capture_output=True, timeout=8)
+            if result.returncode == 0:
+                return True, None
+        except Exception:
+            pass
+
+    return _desktop_search(app_name), None
 
 
 _LINUX_TERMINALS = [
@@ -160,62 +306,110 @@ _LINUX_TERMINALS = [
 ]
 
 
-def _launch_linux(app_name: str) -> bool:
-    # "terminal" means whichever one this distribution actually ships.
+def _launch_linux(app_name: str, file_path: Optional[str] = None) -> tuple[bool, Optional[int]]:
+    # 0. Direct LibreOffice launch (handles --writer/--impress/--calc + --norestore + file_path)
+    if _is_libreoffice_request(app_name, app_name, file_path):
+        lo_cmd = _build_libreoffice_cmd(app_name, file_path)
+        if lo_cmd:
+            try:
+                proc = subprocess.Popen(
+                    lo_cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True, proc.pid
+            except Exception as exc:
+                print(f"[open_app] LibreOffice Popen failed for {lo_cmd!r}: {exc}")
+
+    # 1. File-only launch with system default handler
+    if file_path and not app_name:
+        try:
+            proc = subprocess.Popen(
+                ["xdg-open", file_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True, proc.pid
+        except Exception as exc:
+            print(f"[open_app] xdg-open failed for {file_path!r}: {exc}")
+            return False, None
+
+    # 2. "terminal" means whichever one this distribution actually ships.
     if app_name in ("x-terminal-emulator", "gnome-terminal", "konsole", "terminal"):
         for term in _LINUX_TERMINALS:
             path = shutil.which(term)
             if not path:
                 continue
             try:
-                subprocess.Popen(
-                    [path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                proc = subprocess.Popen(
+                    [path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
-                return True
+                return True, proc.pid
             except Exception:
                 continue
 
+    # 3. Parse multi-token commands safely (e.g. "libreoffice --writer") without shell=True
+    try:
+        tokens = shlex.split(app_name)
+    except ValueError:
+        tokens = [app_name]
+    exe = tokens[0] if tokens else app_name
+    extra_args = tokens[1:] if len(tokens) > 1 else []
+
     binary = (
-        shutil.which(app_name)
-        or shutil.which(app_name.lower())
+        shutil.which(exe)
+        or shutil.which(exe.lower())
         or shutil.which(app_name.lower().replace(" ", "-"))
         or shutil.which(app_name.lower().replace(" ", "_"))
     )
     if binary:
         try:
-            subprocess.Popen(
-                [binary], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            argv = [binary, *extra_args]
+            if file_path:
+                argv.append(file_path)
+            proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
-            return True
-        except Exception:
-            pass
+            return True, proc.pid
+        except Exception as exc:
+            print(f"[open_app] Popen failed for {binary!r}: {exc}")
 
+    # 4. Desktop file launch via gtk-launch (supports passing a file argument)
     for name in (
         app_name.lower(),
         app_name.lower().replace(" ", "-"),
         app_name.lower().replace(" ", ""),
     ):
         try:
-            result = subprocess.run(
-                ["gtk-launch", name], capture_output=True, timeout=5
-            )
+            argv = ["gtk-launch", name]
+            if file_path:
+                argv.append(file_path)
+            result = subprocess.run(argv, capture_output=True, timeout=5)
             if result.returncode == 0:
-                return True
+                return True, None
         except FileNotFoundError:
             break
         except Exception:
             pass
 
+    # 5. xdg-open fallback
+    target = file_path or app_name
     try:
-        result = subprocess.run(
-            ["xdg-open", app_name], capture_output=True, timeout=5
-        )
+        result = subprocess.run(["xdg-open", target], capture_output=True, timeout=5)
         if result.returncode == 0:
-            return True
+            return True, None
     except Exception:
         pass
 
-    return _desktop_search(app_name)
+    return _desktop_search(app_name), None
 
 
 _LAUNCHERS = {
@@ -226,7 +420,7 @@ _LAUNCHERS = {
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  HUD helpers — no-ops without a player, exactly as the whatsapp plugins do
+#  HUD helpers — no-ops without a player
 # ─────────────────────────────────────────────────────────────────────────────
 def _log(player, message: str) -> None:
     if player:
@@ -245,45 +439,153 @@ def _say(player, instruction: str) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  Launch + verify, off the conversation's thread
+#  Real Launch Verification (KWin windows + process table + spawned PID tree)
 # ─────────────────────────────────────────────────────────────────────────────
-def _launch_and_verify(player, spoken: str, launcher_name: str,
-                       before: set[int]) -> None:
-    """The background launch verifier: confirms the app window/process is up.
-    Checks KWin windows on Wayland and process tables.
+def _check_verified(
+    spoken: str,
+    launcher_name: str,
+    before: set[int],
+    spawned_pid: Optional[int] = None,
+    resolved_file: Optional[str] = None,
+    elapsed: float = 0.0,
+) -> Optional[dict]:
+    """Check whether the requested app (and optional file) is confirmed open.
+
+    Returns a dict with verification evidence (window / matched / pid) when
+    confirmed, or None if not yet observable.
     """
+    variants = set(appidentity.spelling_variants(spoken))
+    if launcher_name and launcher_name != spoken:
+        variants.update(appidentity.spelling_variants(launcher_name))
+
+    file_name = Path(resolved_file).name.lower() if resolved_file else ""
+    file_stem = Path(resolved_file).stem.lower() if resolved_file else ""
+    file_stem_folded = appidentity.fold(file_stem) if file_stem else ""
+
+    # 1. Check KWin Wayland windows (most accurate on KDE Plasma / Wayland)
     try:
-        deadline = time.monotonic() + _LAUNCH_TIMEOUT
-        while time.monotonic() < deadline:
-            # 1. Check KWin windows on Wayland
+        from core.kwin_mcp_client import get_client
+        c = get_client()
+        if c.ensure_started():
+            windows = c.get_kwin_windows()
+            for w in windows:
+                raw_caption = str(w.get("caption", ""))
+                caption_l = raw_caption.lower()
+                caption_f = appidentity.fold(raw_caption)
+                app_id_f = appidentity.fold(str(w.get("app_id") or w.get("app") or ""))
+
+                # If opening a specific file, match its filename/stem in the window title
+                if file_name:
+                    if (
+                        file_name in caption_l
+                        or (len(file_stem) >= 3 and file_stem in caption_l)
+                        or (len(file_stem_folded) >= 3 and file_stem_folded in caption_f)
+                    ):
+                        return {"window": raw_caption, "verified_by": "kwin_file_window"}
+
+                # Otherwise match any spelling/runtime variant against window caption or app_id
+                if not file_name:
+                    for v in variants:
+                        if len(v) >= 3 and (v in app_id_f or v in caption_f):
+                            return {"window": raw_caption or spoken, "verified_by": "kwin_window"}
+    except Exception:
+        pass
+
+    # 2. Check process table via appidentity (handles soffice.bin, firefox-bin, etc.)
+    if _PSUTIL:
+        # 2a. If a file was opened, check if any matching process has the file in its cmdline
+        if resolved_file:
             try:
-                from core.kwin_mcp_client import get_client
-                c = get_client()
-                if c.ensure_started():
-                    windows = c.get_kwin_windows()
-                    sp = spoken.lower()
-                    for w in windows:
-                        caption = str(w.get("caption", "")).lower()
-                        app_id = str(w.get("app_id") or w.get("app") or "").lower()
-                        term_match = (
-                            sp in ("terminal", "konsole", "console")
-                            and ("konsole" in caption or "konsole" in app_id or "terminal" in caption or "terminal" in app_id)
-                        )
-                        if sp in caption or sp in app_id or term_match:
-                            _log(player, f"AMATYA: {w.get('caption') or spoken} is open.")
-                            return
+                for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+                    cmdline = proc.info.get("cmdline") or []
+                    if not cmdline:
+                        continue
+                    joined = " ".join(str(a) for a in cmdline).lower()
+                    if resolved_file.lower() in joined or (file_name and file_name in joined):
+                        pid = proc.info.get("pid")
+                        if pid != os.getpid():
+                            return {
+                                "matched": proc.info.get("name") or spoken,
+                                "pid": pid,
+                                "verified_by": "process_cmdline",
+                            }
             except Exception:
                 pass
 
-            # 2. Check process table
-            appeared = appidentity.wait_for_launch(spoken, before, timeout=0.5, poll=0.25)
-            if appeared is not None:
-                _log(player, f"AMATYA: {appeared.label} is open.")
-                return
+        # 2b. Check for a NEW process matching spoken / launcher_name
+        for query in (spoken, launcher_name):
+            if not query:
+                continue
+            for match in appidentity.running(query, include_self=True):
+                if match.pid not in before:
+                    return {
+                        "matched": match.label,
+                        "pid": match.pid,
+                        "verified_by": "process_table",
+                    }
 
-        trouble = (f"{spoken} was asked to start but no new window appeared "
-                   f"within {int(_LAUNCH_TIMEOUT)} seconds.")
+        # 2c. Check the direct Popen process & its children (e.g. libreoffice -> oosplash -> soffice.bin)
+        if spawned_pid and elapsed >= 0.5:
+            try:
+                p = psutil.Process(spawned_pid)
+                if p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
+                    children = [
+                        ch for ch in p.children(recursive=True)
+                        if ch.is_running() and ch.status() != psutil.STATUS_ZOMBIE
+                    ]
+                    if children:
+                        return {
+                            "matched": children[0].name(),
+                            "pid": children[0].pid,
+                            "verified_by": "spawned_child_process",
+                        }
+                    # Direct GUI binary stayed alive past initial startup (no immediate crash)
+                    if elapsed >= 0.8 and p.name().lower() not in ("xdg-open", "gtk-launch", "sh", "bash"):
+                        return {
+                            "matched": p.name(),
+                            "pid": p.pid,
+                            "verified_by": "spawned_process",
+                        }
+            except Exception:
+                pass
+
+    return None
+
+
+def _launch_and_verify(
+    player,
+    spoken: str,
+    launcher_name: str,
+    before: set[int],
+    spawned_pid: Optional[int] = None,
+    resolved_file: Optional[str] = None,
+) -> None:
+    """Background launch verifier for apps that take longer than _SYNC_VERIFY_TIMEOUT."""
+    try:
+        start = time.monotonic()
+        deadline = start + _LAUNCH_TIMEOUT
+        while time.monotonic() < deadline:
+            evidence = _check_verified(
+                spoken, launcher_name, before,
+                spawned_pid=spawned_pid,
+                resolved_file=resolved_file,
+                elapsed=_SYNC_VERIFY_TIMEOUT + (time.monotonic() - start),
+            )
+            if evidence:
+                label = evidence.get("window") or evidence.get("matched") or spoken
+                target = Path(resolved_file).name if resolved_file else label
+                _log(player, f"AMATYA: Verified {target} is open.")
+                _say(player, f"Confirm briefly that {target} is now open.")
+                return
+            time.sleep(0.35)
+
+        target = Path(resolved_file).name if resolved_file else spoken
+        trouble = (
+            f"{target} was asked to start but no matching window or process "
+            f"appeared within {int(_SYNC_VERIFY_TIMEOUT + _LAUNCH_TIMEOUT)} seconds."
+        )
         _log(player, f"AMATYA: {trouble}")
+        _say(player, f"Tell the user plainly: {trouble}")
     except Exception as exc:
         print(f"[open_app] {type(exc).__name__}: {exc}")
 
@@ -293,20 +595,49 @@ def _launch_and_verify(player, spoken: str, launcher_name: str,
 # ─────────────────────────────────────────────────────────────────────────────
 def open_app(parameters=None, response=None, player=None,
              session_memory=None) -> str:
-    spoken = ((parameters or {}).get("app_name") or "").strip()
-    if not spoken:
-        return outcome.failed("open_app", "no application name was given")
+    params = parameters or {}
+    spoken = (params.get("app_name") or "").strip()
+    raw_file = (params.get("file_path") or params.get("path") or "").strip()
+
+    if not spoken and not raw_file:
+        return outcome.failed("open_app", "no application name or file path was given")
 
     if _SYSTEM not in _LAUNCHERS:
         return outcome.failed(
             "open_app", f"this operating system ({_SYSTEM}) is not supported",
-            app=spoken,
+            app=spoken or raw_file,
         )
 
-    # Cooldown & Debounce Guard: prevent runaway loops from spawning infinite instances
+    # Resolve optional file path before launching
+    resolved_file: Optional[str] = None
+    if raw_file:
+        resolved_file = _resolve_file_path(raw_file)
+        if not resolved_file:
+            return outcome.failed(
+                "open_app",
+                f"could not find file '{raw_file}' on disk (checked path, Documents, Desktop, Downloads, and Home)",
+                app=spoken or "file",
+                file_path=raw_file,
+            )
+
+    # Infer display name when only file_path is provided
+    if not spoken and resolved_file:
+        ext = Path(resolved_file).suffix.lower()
+        if ext in _LIBREOFFICE_EXT_FLAGS:
+            spoken = {
+                "--writer": "LibreOffice Writer",
+                "--impress": "LibreOffice Impress",
+                "--calc": "LibreOffice Calc",
+                "--draw": "LibreOffice Draw",
+            }.get(_LIBREOFFICE_EXT_FLAGS[ext], "LibreOffice")
+        else:
+            spoken = Path(resolved_file).name
+
+    # Cooldown & Debounce Guard (only when NOT opening a specific file — opening two
+    # different files in LibreOffice back-to-back must always be allowed)
     now = time.monotonic()
-    app_key = spoken.lower()
-    if (now - _RECENT_LAUNCHES.get(app_key, 0.0)) < _LAUNCH_COOLDOWN_SEC:
+    app_key = f"{spoken.lower()}|{resolved_file or ''}"
+    if not resolved_file and (now - _RECENT_LAUNCHES.get(app_key, 0.0)) < _LAUNCH_COOLDOWN_SEC:
         existing = appidentity.running(spoken, include_self=True)
         if existing:
             for candidate in existing[:8]:
@@ -318,132 +649,89 @@ def open_app(parameters=None, response=None, player=None,
                     )
         return outcome.done("open_app", app=spoken, already_launching=True, verified=True)
 
-    # Already open? Then there is nothing to launch and nothing to wait for,
-    # and saying so is more useful than a second copy. This is also the one
-    # branch that can answer `done` immediately, because the evidence is
-    # already in hand rather than somewhere in the next ten seconds.
-    #
-    # include_self, unlike the close path, and for the opposite reason. There
-    # the assistant's own processes must never be a TARGET; here the question
-    # is only "is this already running", and it is already running whether the
-    # process belongs to us or not. Without this, asking to open the very
-    # application the assistant lives inside reports `started` and goes off to
-    # launch a second copy of it — seen exactly that way, against a packaged
-    # build whose siblings the close guard had just learnt to protect.
-    existing = appidentity.running(spoken, include_self=True)
-    if existing:
-        best = existing[0]
-        # ALREADY RUNNING IS NOT ALREADY DONE.
-        #
-        # This branch used to report "it was already open" and stop. That is
-        # true and useless: an application running behind three other windows
-        # is not on the user's screen, nothing changed when they asked, and
-        # from where they are sitting the assistant did not open anything.
-        # Reported as a bug in exactly those words — "it does not even open
-        # applications" — with WhatsApp and Edge both running in the tray.
-        #
-        # Clicking a taskbar icon for a running app raises its window. So does
-        # this. When there is no window to raise — a background service, or an
-        # app that has gone to the tray — focus() says so and the launcher runs
-        # below, which is what brings a tray app back.
-        # Try every candidate, not just the best-scoring one.
-        #
-        # A modern application is many processes and only one of them owns the
-        # window. Ranking puts the exact name match first, and on Windows that
-        # is routinely a background service: measured here, `WhatsApp` and
-        # `msedge` both scored 100 on processes with no window at all, so
-        # focusing "the best match" focused nothing and the branch gave up.
-        #
-        # Store apps are the harder half of the same thing — their window
-        # belongs to ApplicationFrameHost, not to the app's own process — which
-        # is why failing all of these falls through to the launcher rather than
-        # reporting failure. Typing the name into the Start Menu raises a
-        # running Store app, and that is the path that ends up serving them.
-        for candidate in existing[:8]:
-            if appidentity.focus(candidate):
-                _log(player, f"AMATYA: {candidate.label} brought to the front.")
-                return outcome.done(
-                    "open_app", app=spoken, matched=candidate.label,
-                    already_running=True, focused=True, verified=True,
-                )
-        print(f"[open_app] {best.label} is running but no window could be "
-              f"raised — launching it instead, which is what brings back an "
-              f"app that is only in the tray.")
+    # If NO specific file was requested and the app is already running, raise its window.
+    # When a specific file IS requested, NEVER short-circuit — pass the file to the app
+    # so it opens that document directly instead of focusing a blank Start Center window.
+    if not resolved_file:
+        existing = appidentity.running(spoken, include_self=True)
+        if existing:
+            best = existing[0]
+            for candidate in existing[:8]:
+                if appidentity.focus(candidate):
+                    _log(player, f"AMATYA: {candidate.label} brought to the front.")
+                    return outcome.done(
+                        "open_app", app=spoken, matched=candidate.label,
+                        already_running=True, focused=True, verified=True,
+                    )
+            print(f"[open_app] {best.label} is running but no window could be "
+                  f"raised — launching it instead.")
 
-    launcher_name = appidentity.launcher_name(spoken)
+    launcher_name = appidentity.launcher_name(spoken) if spoken else ""
     before = appidentity.snapshot()
-    _log(player, f"AMATYA: Opening {spoken}…")
+    target_desc = f"{Path(resolved_file).name} in {spoken}" if resolved_file else spoken
+    _log(player, f"AMATYA: Opening {target_desc}…")
 
     _RECENT_LAUNCHES[app_key] = time.monotonic()
     launcher = _LAUNCHERS[_SYSTEM]
-    requested = launcher(launcher_name)
+    requested, spawned_pid = launcher(launcher_name, file_path=resolved_file)
     if not requested and launcher_name.lower() != spoken.lower():
-        requested = launcher(spoken)
+        requested, spawned_pid = launcher(spoken, file_path=resolved_file)
 
-    # Fast verification: wait up to 2 seconds for window/process to appear
-    deadline = time.time() + 2.0
-    while time.time() < deadline:
+    if not requested:
+        return outcome.failed(
+            "open_app", f"could not launch {target_desc}",
+            app=spoken, file_path=resolved_file,
+        )
+
+    # Synchronous verification: poll every 0.25 s up to _SYNC_VERIFY_TIMEOUT (6 s),
+    # returning immediately as soon as the window or process is confirmed.
+    start = time.monotonic()
+    deadline = start + _SYNC_VERIFY_TIMEOUT
+    while time.monotonic() < deadline:
         time.sleep(0.25)
-        # 1. Check KWin windows on Wayland
-        try:
-            from core.kwin_mcp_client import get_client
-            c = get_client()
-            if c.ensure_started():
-                windows = c.get_kwin_windows()
-                for w in windows:
-                    caption = str(w.get("caption", "")).lower()
-                    app_id = str(w.get("app_id") or w.get("app") or "").lower()
-                    sp = spoken.lower()
-                    term_match = (
-                        sp in ("terminal", "konsole", "console")
-                        and ("konsole" in caption or "konsole" in app_id or "terminal" in caption or "terminal" in app_id)
-                    )
-                    if sp in caption or sp in app_id or term_match:
-                        _log(player, f"AMATYA: {w.get('caption') or spoken} is open.")
-                        return outcome.done(
-                            "open_app", app=spoken, window=w.get("caption"), verified=True
-                        )
-        except Exception:
-            pass
+        elapsed = time.monotonic() - start
+        evidence = _check_verified(
+            spoken, launcher_name, before,
+            spawned_pid=spawned_pid,
+            resolved_file=resolved_file,
+            elapsed=elapsed,
+        )
+        if evidence:
+            label = evidence.get("window") or evidence.get("matched") or spoken
+            _log(player, f"AMATYA: Verified {target_desc} is open ({label}).")
+            extra = {k: v for k, v in evidence.items()}
+            if resolved_file:
+                extra["file_path"] = resolved_file
+            return outcome.done("open_app", app=spoken, verified=True, **extra)
 
-        # 2. Check process table
-        appeared = appidentity.wait_for_launch(spoken, before, timeout=0.1, poll=0.1)
-        if appeared is not None:
-            _log(player, f"AMATYA: {appeared.label} is open.")
-            return outcome.done(
-                "open_app", app=spoken, matched=appeared.label, verified=True
-            )
-
+    # Still starting (e.g. heavy game launcher): keep verifying in background & announce
     threading.Thread(
         target=_launch_and_verify,
-        args=(player, spoken, launcher_name, before),
+        args=(player, spoken, launcher_name, before, spawned_pid, resolved_file),
         daemon=True, name=f"open-app-{spoken[:20]}",
     ).start()
 
-    return outcome.started("open_app", app=spoken)
+    return outcome.started("open_app", app=spoken, file_path=resolved_file)
 
 
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "open_app",
     "description": (
-        "Opens an application on this computer. Use whenever the user asks to "
-        "open, launch or start any app or program. Put the application's name "
-        "in 'app_name' exactly as the user said it. "
-        "This tool answers immediately and confirms the launch in the "
-        "background: on status=started say only that it is opening, never that "
-        "it is open. If it does not appear, you will be told separately - "
-        "relay that plainly rather than claiming success. Never say you opened "
-        "something without calling this tool. "
+        "Opens an application OR opens a specific file/document directly in an "
+        "application (such as a .doc/.docx/.odt document or .ppt/.pptx/.odp "
+        "presentation in LibreOffice), and verifies that the window or process "
+        "actually opened. "
+        "When the user asks to open a specific document, presentation, "
+        "spreadsheet, or PDF (e.g. 'open report.docx in LibreOffice' or 'open "
+        "slides.pptx'), ALWAYS pass the filename or full path in 'file_path' so "
+        "it opens the exact file directly instead of opening a blank Start Center "
+        "or New page. "
+        "On status=done with verified=true, confirm plainly that it is open. "
+        "On status=started, say it is still launching and wait for confirmation. "
         "To CLOSE an application use computer_control with action='close_app', "
         "not this tool. "
-        "DO NOT use this tool to reach a WEB PAGE. 'open Chrome and go to "
-        "YouTube', 'open YouTube', 'search the web' are all browser_control "
-        "alone - it opens the browser itself. Calling open_app for the browser "
-        "first and browser_control after it launches the browser TWICE, the "
-        "second copy on a different profile, which is what puts a 'Who's using "
-        "Chrome?' picker on the screen. Use this tool only when the user wants "
-        "the application and nothing in it."
+        "DO NOT use this tool to reach a WEB PAGE — use browser_control alone."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -451,16 +739,24 @@ TOOL = {
             "app_name": {
                 "type": "STRING",
                 "description": (
-                    "The application's REAL name, not the user's shorthand. "
-                    "Expand abbreviations and nicknames before passing them: "
-                    "'wp' or 'whats' is 'WhatsApp', 'ig' is 'Instagram', 'vs "
-                    "code' is 'Visual Studio Code'. A two-letter fragment "
-                    "matches the wrong program - 'wp' finds WPS Office. Any "
-                    "application on the machine works; there is no fixed list."
+                    "The application's REAL name, not the user's shorthand "
+                    "(e.g. 'LibreOffice', 'LibreOffice Writer', 'LibreOffice Impress', "
+                    "'Visual Studio Code', 'Firefox'). Optional if 'file_path' is "
+                    "provided — the right app (e.g. LibreOffice Writer for .docx, "
+                    "LibreOffice Impress for .pptx) is chosen automatically."
                 ),
-            }
+            },
+            "file_path": {
+                "type": "STRING",
+                "description": (
+                    "Optional path or filename to open directly inside the app "
+                    "(e.g. '/home/user/Documents/deck.pptx', '~/report.docx', or "
+                    "'resume.docx'). Automatically resolved across Documents, "
+                    "Desktop, Downloads, and Home if only a filename is given."
+                ),
+            },
         },
-        "required": ["app_name"],
+        "required": [],
     },
     "handler": open_app,
 }

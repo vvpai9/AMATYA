@@ -152,6 +152,11 @@ def _pcm_level(samples) -> float:
 # is trusted again: covers room decay and the speaker's own settling.
 _TAIL_MARGIN = 0.25
 
+# If AMATYA is flagged as speaking but no audio has been written for this long
+# and nothing is queued, the end-of-turn signal was lost (interrupted turn or
+# dropped packet). Releasing it prevents the mic from staying closed for good.
+_SPEAK_STUCK_S = 5.0
+
 # How long a sent turn may go unanswered before the session is presumed dead.
 #
 # A Live session can go half-dead: the server stops answering but the socket is
@@ -672,6 +677,7 @@ class AmatyaLive:
         self.out_queue            = None
         self._loop                     = None
         self._is_speaking         = False
+        self._last_audio_out_t    = 0.0
         self._speaking_lock       = threading.Lock()
         self._phone_active        = False   # True while phone mic is streaming; pauses PC mic
         self._pending_vision       = None    # (img_bytes, mime_type, question, angle) to inject after tool response
@@ -2219,8 +2225,17 @@ class AmatyaLive:
                     ):
                         self.set_speaking(False)
                         self._turn_done_event.clear()
+                    elif (
+                        self._is_speaking
+                        and self.audio_in_queue.empty()
+                        and self._last_audio_out_t > 0.0
+                        and (time.monotonic() - self._last_audio_out_t) > _SPEAK_STUCK_S
+                    ):
+                        print(f"[Audio] Speaking flag stuck >{_SPEAK_STUCK_S:.0f}s with empty queue — releasing mic.")
+                        self.set_speaking(False)
                     continue
 
+                self._last_audio_out_t = time.monotonic()
                 self.set_speaking(True)
 
                 # Batch all immediately-available chunks into one write to reduce

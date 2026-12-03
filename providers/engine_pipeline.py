@@ -102,6 +102,20 @@ _VAD_ABSOLUTE_MIN = 0.0012 # natural speech on laptop built-in mic
 _MAX_TOOL_ROUNDS = 4
 
 
+def _tool_call_message(call: FunctionCall) -> dict:
+    """Serialize a tool call, retaining Gemini thought_signature when present."""
+    item: dict[str, Any] = {
+        "id": call.id,
+        "type": "function",
+        "function": {"name": call.name, "arguments": json.dumps(call.args)},
+    }
+    if call.thought_signature:
+        item["extra_content"] = {
+            "google": {"thought_signature": call.thought_signature},
+        }
+    return item
+
+
 class PipelineEngine:
     """STT -> LLM -> TTS, wearing the Live session's interface."""
 
@@ -512,9 +526,7 @@ class PipelineEngine:
                     for c in repeats:
                         self._history.append({
                             "role": "assistant", "content": None,
-                            "tool_calls": [{"id": c.id, "type": "function",
-                                            "function": {"name": c.name,
-                                                         "arguments": json.dumps(c.args)}}]})
+                            "tool_calls": [_tool_call_message(c)]})
                         self._history.append({
                             "role": "tool", "tool_call_id": c.id, "name": c.name,
                             "content": self._done_calls[_signature(c)]})
@@ -543,11 +555,7 @@ class PipelineEngine:
                     self._done_calls.setdefault(_signature(c), "")
 
                 entry: dict[str, Any] = {"role": "assistant", "content": text or None,
-                                         "tool_calls": [
-                                             {"id": c.id, "type": "function",
-                                              "function": {"name": c.name,
-                                                           "arguments": json.dumps(c.args)}}
-                                             for c in calls]}
+                                         "tool_calls": [_tool_call_message(c) for c in calls]}
                 self._history.append(entry)
                 self._awaiting = {c.id: c.name for c in calls}
                 self._pending_sigs = {c.id: _signature(c) for c in calls}

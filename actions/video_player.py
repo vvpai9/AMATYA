@@ -25,6 +25,7 @@ SOUND IS OFF UNTIL ASKED FOR
 from __future__ import annotations
 
 import re
+import shutil
 import threading
 import webbrowser
 from pathlib import Path
@@ -85,6 +86,26 @@ _BLOCKED_MEME_KEYWORDS = (
 )
 
 
+def _ydl_opts(**extra) -> dict:
+    """yt-dlp options with auto-detected JS runtime (deno/node/bun/quickjs).
+
+    Current yt-dlp requires an external JS runtime for most YouTube videos and
+    defaults only to deno; enabling whichever runtime is on PATH prevents
+    "no usable format" playback failures inside the HUD.
+    """
+    opts: dict = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+    }
+    runtimes = {rt: {} for rt in ("deno", "node", "bun", "quickjs") if shutil.which(rt)}
+    if runtimes:
+        opts["js_runtimes"] = runtimes
+    opts.update(extra)
+    return opts
+
+
 def _resolve_youtube(url_or_query: str) -> tuple[str, str, str, str]:
     """(video_url, audio_url, title, error). Needs yt-dlp; says so when absent."""
     try:
@@ -96,8 +117,7 @@ def _resolve_youtube(url_or_query: str) -> tuple[str, str, str, str]:
 
     is_direct_url = bool(_YT.search(url_or_query))
     query = url_or_query if is_direct_url else f"ytsearch5:{url_or_query}"
-    opts = {"quiet": True, "no_warnings": True, "skip_download": True,
-            "noplaylist": True}
+    opts = _ydl_opts()
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             raw_info = ydl.extract_info(query, download=False)

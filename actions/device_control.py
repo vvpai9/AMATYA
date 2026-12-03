@@ -40,6 +40,15 @@ SKILL_METADATA = {
         "ssh_exec",
         "ssh_transfer",
         "ssh_status",
+        "probe_device",
+        "wake_device",
+        "pair_kdeconnect",
+        "connect_adb",
+        "ssh_terminal",
+        "setup_ssh_key",
+        "remote_update",
+        "remote_reboot",
+        "remote_shutdown",
     ],
     "security_level": "high",
 }
@@ -47,12 +56,14 @@ SKILL_METADATA = {
 TOOL = {
     "name": "device_control",
     "description": (
-        "AMATYA Connected Devices & Network Control subsystem. Discover LAN/"
-        "Tailscale/KDE Connect/ADB devices; transfer files to your Android phone "
-        "('send_file'), ring phone ('ring_phone'), share clipboard, check phone "
-        "battery/status; control Redmi Android TV ('tv_key', 'tv_volume', "
-        "'tv_launch_app', 'tv_cast_url', 'tv_status'); monitor or transfer files "
-        "to remote computers via SSH ('ssh_status', 'ssh_exec', 'ssh_transfer')."
+        "AMATYA Connected Devices & Multi-Device LAN Control subsystem. Discover "
+        "and probe ANY device on the local network ('discover', 'probe_device'); "
+        "pair additional phones/tablets/PCs via KDE Connect ('pair_kdeconnect') or "
+        "Wi-Fi ADB ('connect_adb'); wake sleeping LAN PCs via Wake-on-LAN ('wake_device'); "
+        "open interactive SSH terminals ('ssh_terminal'), set up SSH keys ('setup_ssh_key'), "
+        "or remotely update/reboot/shutdown other LAN computers ('remote_update', "
+        "'remote_reboot', 'remote_shutdown'); transfer files/ring/check status on Android "
+        "phones; and control Android TVs."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -60,10 +71,13 @@ TOOL = {
             "action": {
                 "type": "STRING",
                 "description": (
-                    "Action: 'discover', 'register', 'send_file', 'ring_phone', "
+                    "Action: 'discover', 'probe_device', 'register', 'wake_device', "
+                    "'pair_kdeconnect', 'connect_adb', 'send_file', 'ring_phone', "
                     "'share_clipboard', 'phone_status', 'phone_launch_app', "
                     "'tv_key', 'tv_power', 'tv_volume', 'tv_launch_app', 'tv_cast_url', "
-                    "'tv_status', 'setup_tv', 'pair_tv', 'ssh_exec', 'ssh_transfer', 'ssh_status'."
+                    "'tv_status', 'setup_tv', 'pair_tv', 'ssh_exec', 'ssh_transfer', "
+                    "'ssh_status', 'ssh_terminal', 'setup_ssh_key', 'remote_update', "
+                    "'remote_reboot', 'remote_shutdown'."
                 ),
             },
             "device": {
@@ -107,6 +121,9 @@ TOOL = {
                 "description": "Pairing code (PIN) displayed on TV screen for 'pair_tv'.",
             },
             "ip_address": {"type": "STRING"},
+            "mac_address": {"type": "STRING", "description": "MAC address for Wake-on-LAN or device registration."},
+            "ssh_user": {"type": "STRING", "description": "SSH username for remote LAN computers."},
+            "ssh_port": {"type": "INTEGER", "description": "SSH or ADB port (default 22 for SSH, 5555 for ADB)."},
             "device_type": {"type": "STRING"},
             "authorized": {"type": "BOOLEAN"},
         },
@@ -136,14 +153,68 @@ def execute(
 
     if action == "register":
         did = dev_target or str(parameters.get("device_id", "") or "").strip()
+        extra: dict[str, Any] = {}
+        for k in ("mac_address", "ssh_user", "ssh_port", "transport"):
+            if parameters.get(k):
+                extra[k] = parameters[k]
         ok, msg = mgr.register_or_authorize(
             device_id=did,
             name=parameters.get("name"),
             device_type=str(parameters.get("device_type", "android_phone")),
             ip_address=str(parameters.get("ip_address", "")),
             authorized=bool(parameters.get("authorized", True)),
+            extra=extra or None,
         )
         return outcome.done("device_control", result=msg) if ok else outcome.failed("device_control", msg)
+
+    if action in ("probe_device", "ping_device", "probe", "lan_probe"):
+        target = dev_target or str(parameters.get("ip_address", "") or "").strip()
+        res = mgr.probe_lan_device(target)
+        if not res.get("ok"):
+            return outcome.failed("device_control", res.get("error", "Probe failed."), data=res)
+        svcs = ", ".join(res.get("open_services") or []) or "none detected"
+        recs = "; ".join(res.get("recommendations") or []) or "no automated control port open"
+        msg = (
+            f"{res['target']} ({res['ip_address']}, MAC={res.get('mac_address') or 'unknown'}): "
+            f"reachable={res['reachable']}, services=[{svcs}]. {recs}"
+        )
+        return outcome.done("device_control", result=msg, data=res)
+
+    if action in ("wake_device", "wol", "wake_on_lan"):
+        res = mgr.send_wol(
+            device_query=dev_target or str(parameters.get("ip_address", "") or ""),
+            mac_address=str(parameters.get("mac_address", "") or ""),
+        )
+        if not res.get("ok"):
+            return outcome.failed("device_control", res.get("error", "Wake-on-LAN failed."), data=res)
+        return outcome.done("device_control", result=res["message"], data=res)
+
+    if action in ("pair_kdeconnect", "pair_phone", "kdeconnect_pair"):
+        res = mgr.pair_kdeconnect_device(query=dev_target or str(parameters.get("ip_address", "") or ""))
+        if not res.get("ok"):
+            return outcome.failed("device_control", res.get("error", "KDE Connect pairing failed."), data=res)
+        return outcome.done("device_control", result=res["message"], data=res)
+
+    if action in ("connect_adb", "adb_connect", "pair_adb"):
+        ip = str(parameters.get("ip_address", "") or dev_target).strip()
+        port = int(parameters.get("ssh_port") or parameters.get("port") or 5555)
+        res = mgr.connect_adb_device(ip_address=ip, port=port, alias=str(parameters.get("name", "") or ""))
+        if not res.get("ok"):
+            return outcome.failed("device_control", res.get("error", "ADB connect failed."), data=res)
+        return outcome.done("device_control", result=res["message"], data=res)
+
+    if action in ("ssh_terminal", "setup_ssh_key", "remote_update", "remote_reboot", "remote_shutdown"):
+        res = mgr.remote_terminal_action(
+            sub_action=action,
+            device_query=dev_target,
+            ip_address=str(parameters.get("ip_address", "") or ""),
+            ssh_user=str(parameters.get("ssh_user", "") or ""),
+            ssh_port=int(parameters.get("ssh_port") or 22),
+            remote_command=str(parameters.get("remote_command", "") or ""),
+        )
+        if not res.get("ok"):
+            return outcome.failed("device_control", res.get("error", f"{action} failed."), data=res)
+        return outcome.done("device_control", result=res["message"], data=res)
 
     # Phone actions
     if action in ("send_file", "ring_phone", "share_clipboard", "phone_status", "phone_launch_app"):

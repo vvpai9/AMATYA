@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -1128,6 +1130,323 @@ class ConnectedDeviceManager:
             "device": dev["name"],
             "host": f"{user}@{host}:{port}",
             "status": dev["status"],
+        }
+
+    # ── 8.5 Multi-Device LAN Control (WoL, Probe, Pair, ADB, Remote Maint) ──
+
+    @staticmethod
+    def _lookup_mac_from_arp(ip_address: str) -> str:
+        """Look up a device's MAC address from the local ARP/neighbor table."""
+        if not ip_address:
+            return ""
+        try:
+            if platform.system() == "Linux" and shutil.which("ip"):
+                r = subprocess.run(["ip", "neigh", "show", ip_address], capture_output=True, text=True, timeout=3)
+                m = re.search(r"lladdr\s+([0-9a-fA-F:]{17})", r.stdout or "")
+                if m:
+                    return m.group(1).lower()
+            r = subprocess.run(["arp", "-n", ip_address] if platform.system() != "Windows" else ["arp", "-a", ip_address],
+                               capture_output=True, text=True, timeout=3)
+            m = re.search(r"([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}", r.stdout or "")
+            if m:
+                return m.group(0).replace("-", ":").lower()
+        except Exception:
+            pass
+        return ""
+
+    def send_wol(
+        self,
+        device_query: str = "",
+        mac_address: str = "",
+        broadcast: str = "255.255.255.255",
+        port: int = 9,
+    ) -> dict[str, Any]:
+        """Send a Wake-on-LAN (WoL) UDP magic packet to wake a sleeping/off LAN device."""
+        dev = self.resolve_device(device_query) if device_query else None
+        mac = (mac_address or "").strip()
+        if not mac and dev:
+            mac = str(dev.get("mac_address", "") or "").strip()
+            if not mac and dev.get("ip_address"):
+                mac = self._lookup_mac_from_arp(str(dev["ip_address"]))
+        if not mac and device_query and re.match(r"^\d+\.\d+\.\d+\.\d+$", device_query.strip()):
+            mac = self._lookup_mac_from_arp(device_query.strip())
+
+        clean_mac = re.sub(r"[^0-9a-fA-F]", "", mac)
+        if len(clean_mac) != 12:
+            return {
+                "ok": False,
+                "error": f"Valid MAC address required for Wake-on-LAN (got '{mac or 'none'}'). Register the device with its mac_address or pass mac_address directly.",
+            }
+
+        formatted_mac = ":".join(clean_mac[i:i + 2] for i in range(0, 12, 2)).lower()
+        magic_packet = b"\xff" * 6 + bytes.fromhex(clean_mac) * 16
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                sock.sendto(magic_packet, (broadcast, int(port)))
+            return {
+                "ok": True,
+                "mac_address": formatted_mac,
+                "broadcast": broadcast,
+                "port": int(port),
+                "message": f"Sent Wake-on-LAN magic packet to {dev['name'] if dev else formatted_mac} ({formatted_mac}).",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Wake-on-LAN failed: {exc}"}
+
+    def probe_lan_device(self, target: str) -> dict[str, Any]:
+        """Probe a LAN device (by registered name or IP) for reachability, MAC, and control services."""
+        import concurrent.futures
+
+        dev = self.resolve_device(target)
+        ip = str(dev.get("ip_address", "") if dev else target).strip()
+        if not ip:
+            return {"ok": False, "error": f"Could not resolve IP address for '{target}'."}
+
+        # Quick ping check
+        ping_ok = False
+        latency_ms: float | None = None
+        try:
+            flag = "-n" if platform.system() == "Windows" else "-c"
+            w_flag = "-w" if platform.system() == "Windows" else "-W"
+            r = subprocess.run(["ping", flag, "1", w_flag, "1", ip], capture_output=True, text=True, timeout=3)
+            ping_ok = r.returncode == 0
+            m = re.search(r"time[=<]\s*([\d.]+)\s*ms", r.stdout or "", re.IGNORECASE)
+            if m:
+                latency_ms = float(m.group(1))
+        except Exception:
+            pass
+
+        service_ports = {
+            22: "ssh",
+            80: "http",
+            445: "smb",
+            1716: "kdeconnect",
+            3389: "rdp",
+            5555: "adb",
+            5900: "vnc",
+            8009: "chromecast",
+            8080: "http_alt",
+            8123: "home_assistant",
+        }
+
+        def _check_port(p: int) -> tuple[int, bool]:
+            try:
+                with socket.create_connection((ip, p), timeout=0.45):
+                    return p, True
+            except Exception:
+                return p, False
+
+        open_services: list[str] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+            for p, is_open in ex.map(_check_port, service_ports.keys()):
+                if is_open:
+                    open_services.append(f"{service_ports[p]}:{p}")
+
+        mac = self._lookup_mac_from_arp(ip)
+        recommendations: list[str] = []
+        svc_names = {s.split(":")[0] for s in open_services}
+        if "ssh" in svc_names:
+            recommendations.append("SSH control ready (use ssh_terminal, ssh_exec, or remote_update)")
+        if "kdeconnect" in svc_names:
+            recommendations.append("KDE Connect available (use pair_kdeconnect)")
+        if "adb" in svc_names:
+            recommendations.append("ADB over Wi-Fi open (use connect_adb)")
+        if "chromecast" in svc_names:
+            recommendations.append("Android TV / Cast protocol detected (use setup_tv / pair_tv)")
+        if mac:
+            recommendations.append(f"Wake-on-LAN supported (MAC {mac})")
+
+        return {
+            "ok": True,
+            "target": dev["name"] if dev else ip,
+            "ip_address": ip,
+            "mac_address": mac,
+            "reachable": ping_ok or bool(open_services),
+            "latency_ms": latency_ms,
+            "open_services": open_services,
+            "recommendations": recommendations,
+        }
+
+    def pair_kdeconnect_device(self, query: str = "") -> dict[str, Any]:
+        """List reachable KDE Connect devices and pair a new phone/tablet/PC on the LAN."""
+        cli = shutil.which("kdeconnect-cli")
+        if not cli:
+            return {"ok": False, "error": "kdeconnect-cli is not installed on this machine."}
+        try:
+            r = subprocess.run([cli, "-l"], capture_output=True, text=True, timeout=8)
+            lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip().startswith("-")]
+            found: list[dict[str, Any]] = []
+            for ln in lines:
+                m = re.match(r"-\s+(.+?):\s+([A-Za-z0-9_-]+)(?:\s+on\s+([\d.]+))?.*\((.+)\)", ln)
+                if m:
+                    status = m.group(4).lower()
+                    found.append({
+                        "name": m.group(1).strip(),
+                        "kdeconnect_id": m.group(2).strip(),
+                        "ip_address": (m.group(3) or "").strip(),
+                        "paired": "paired" in status,
+                        "reachable": "reachable" in status,
+                        "status": m.group(4).strip(),
+                    })
+
+            q = (query or "").strip().lower()
+            target_dev = None
+            for item in found:
+                if q and (q in item["name"].lower() or q == item["kdeconnect_id"].lower() or q == item["ip_address"]):
+                    target_dev = item
+                    break
+            if target_dev is None and not q:
+                # Pick first reachable unpaired device
+                for item in found:
+                    if item["reachable"] and not item["paired"]:
+                        target_dev = item
+                        break
+
+            if not target_dev:
+                return {
+                    "ok": True,
+                    "devices": found,
+                    "message": (
+                        f"Found {len(found)} KDE Connect device(s), no unpaired device matched '{query}'. "
+                        "Open the KDE Connect app on the other phone/PC on the same Wi-Fi and try again."
+                    ),
+                }
+
+            if not target_dev["paired"]:
+                pr = subprocess.run([cli, "--pair", "-d", target_dev["kdeconnect_id"]], capture_output=True, text=True, timeout=15)
+                if pr.returncode != 0:
+                    return {"ok": False, "error": (pr.stderr or pr.stdout or "Pairing request failed.").strip(), "device": target_dev}
+
+            did = re.sub(r"[^a-z0-9]+", "_", target_dev["name"].lower()).strip("_") or target_dev["kdeconnect_id"][:12]
+            self.register_or_authorize(
+                device_id=did,
+                name=target_dev["name"],
+                device_type="android_phone",
+                ip_address=target_dev["ip_address"],
+                authorized=True,
+                extra={
+                    "transport": "kdeconnect",
+                    "kdeconnect_id": target_dev["kdeconnect_id"],
+                    "connectivity": "online",
+                },
+            )
+            return {
+                "ok": True,
+                "device_id": did,
+                "device": target_dev,
+                "message": f"Sent KDE Connect pairing request to {target_dev['name']} ({target_dev['kdeconnect_id']}) and registered as '{did}'. Accept the prompt on the device.",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"KDE Connect pairing failed: {exc}"}
+
+    def connect_adb_device(self, ip_address: str, port: int = 5555, alias: str = "") -> dict[str, Any]:
+        """Connect to another Android phone, tablet, or TV over Wi-Fi ADB and register it."""
+        adb = shutil.which("adb")
+        if not adb:
+            return {"ok": False, "error": "adb is not installed on this machine."}
+        ip = (ip_address or "").strip()
+        if not ip:
+            return {"ok": False, "error": "ip_address is required for connect_adb."}
+        serial = f"{ip}:{int(port)}"
+        try:
+            r = subprocess.run([adb, "connect", serial], capture_output=True, text=True, timeout=10)
+            out = (r.stdout or r.stderr or "").strip()
+            if r.returncode != 0 or ("connected" not in out.lower() and "already connected" not in out.lower()):
+                return {"ok": False, "error": f"ADB connect failed for {serial}: {out}"}
+
+            # Query device model
+            mr = subprocess.run([adb, "-s", serial, "shell", "getprop", "ro.product.model"], capture_output=True, text=True, timeout=6)
+            model = (mr.stdout or "").strip() or alias or f"Android ({ip})"
+            did = re.sub(r"[^a-z0-9]+", "_", (alias or model).lower()).strip("_") or f"adb_{ip.replace('.', '_')}"
+            self.register_or_authorize(
+                device_id=did,
+                name=alias or model,
+                device_type="android_phone",
+                ip_address=ip,
+                authorized=True,
+                extra={
+                    "transport": "adb",
+                    "adb_serial": serial,
+                    "connectivity": "online",
+                },
+            )
+            return {
+                "ok": True,
+                "device_id": did,
+                "serial": serial,
+                "model": model,
+                "message": f"Connected to {model} at {serial} via ADB and registered as '{did}'.",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"ADB connect failed: {exc}"}
+
+    def remote_terminal_action(
+        self,
+        sub_action: str,
+        device_query: str = "",
+        ip_address: str = "",
+        ssh_user: str = "",
+        ssh_port: int = 22,
+        remote_command: str = "",
+    ) -> dict[str, Any]:
+        """Open an interactive SSH terminal or run remote maintenance on another LAN computer."""
+        from actions.system_maintenance import launch_in_terminal
+
+        if not shutil.which("ssh"):
+            return {"ok": False, "error": "OpenSSH client (`ssh`) is not installed on this machine."}
+
+        dev = self.resolve_device(device_query) if device_query else None
+        host = (ip_address or (dev.get("ip_address", "") if dev else "") or (device_query if re.match(r"^\d+\.\d+\.\d+\.\d+$", device_query or "") else "")).strip()
+        if not host:
+            return {"ok": False, "error": f"Could not resolve host IP for '{device_query}'. Provide ip_address or register the computer first."}
+
+        user = (ssh_user or (dev.get("ssh_user", "") if dev else "") or os.environ.get("USER") or "ubuntu").strip()
+        port = int(ssh_port or (dev.get("ssh_port", 22) if dev else 22) or 22)
+        act = (sub_action or "ssh_terminal").strip().lower()
+        target_label = dev["name"] if dev else f"{user}@{host}"
+
+        if act == "setup_ssh_key":
+            cmd = (
+                f"if [ ! -f ~/.ssh/id_ed25519 ]; then ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519; fi && "
+                f"ssh-copy-id -p {port} {shlex.quote(user + '@' + host)}"
+            )
+            title = f"AMATYA — Setup SSH Key ({target_label})"
+        elif act == "remote_update":
+            remote_script = (
+                "if command -v apt >/dev/null; then sudo apt update && sudo apt full-upgrade; "
+                "elif command -v dnf >/dev/null; then sudo dnf upgrade --refresh; "
+                "elif command -v pacman >/dev/null; then sudo pacman -Syu; "
+                "elif command -v zypper >/dev/null; then sudo zypper refresh && sudo zypper dup; "
+                "elif command -v apk >/dev/null; then sudo apk update && sudo apk upgrade; "
+                "else echo 'Unsupported package manager on remote host'; fi"
+            )
+            cmd = f"ssh -t -p {port} {shlex.quote(user + '@' + host)} {shlex.quote(remote_script)}"
+            title = f"AMATYA — Remote Update ({target_label})"
+        elif act == "remote_reboot":
+            cmd = f"ssh -t -p {port} {shlex.quote(user + '@' + host)} 'sudo reboot'"
+            title = f"AMATYA — Remote Reboot ({target_label})"
+        elif act == "remote_shutdown":
+            cmd = f"ssh -t -p {port} {shlex.quote(user + '@' + host)} 'sudo shutdown -h now'"
+            title = f"AMATYA — Remote Shutdown ({target_label})"
+        else:  # ssh_terminal
+            if remote_command:
+                cmd = f"ssh -t -p {port} {shlex.quote(user + '@' + host)} {shlex.quote(remote_command)}"
+            else:
+                cmd = f"ssh -p {port} {shlex.quote(user + '@' + host)}"
+            title = f"AMATYA — SSH ({target_label})"
+
+        ok, term, pid = launch_in_terminal(title, cmd)
+        if not ok:
+            return {"ok": False, "error": f"Failed to open terminal ({term}) for {act} on {user}@{host}."}
+        return {
+            "ok": True,
+            "action": act,
+            "host": f"{user}@{host}:{port}",
+            "terminal": term,
+            "pid": pid,
+            "verified": True,
+            "message": f"Opened {term} for {act} on {target_label} ({user}@{host}:{port}).",
         }
 
 
